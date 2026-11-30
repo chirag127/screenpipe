@@ -17,7 +17,8 @@ a pointer.
 - `docs/macos-dev-builds.md` — canonical fast native build commands and the
   exceptional signed-bundle/TCC path.
 - skill `develop-screenpipe-windows` — before any Windows-native development or
-  testing on a cloud VM; it defines the supported disposable-image workflow.
+  testing; it supports an authorized Windows machine or an optional validated
+  disposable-image workflow.
 - skill `screenpipe-tauri` — before adding or changing Tauri commands or their
   TypeScript bindings.
 

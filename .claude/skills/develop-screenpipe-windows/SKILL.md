@@ -1,6 +1,6 @@
 ---
 name: develop-screenpipe-windows
-description: Develop and test Screenpipe Windows-native changes on a disposable Azure VM created from the prepared Screenpipe Windows dev image. Use for Windows compiler, process, service, local API, desktop, capture, installer, or permission behavior. Do not use for React-only work proved by the browser mock.
+description: Develop and test Screenpipe Windows-native changes on a user-authorized Windows machine or an optional validated disposable Azure VM. Use for Windows compiler, process, service, local API, desktop, capture, installer, or permission behavior. Do not use for React-only work proved by the browser mock.
 ---
 
 <!-- screenpipe — AI that knows everything you've seen, said, or heard -->
@@ -9,9 +9,18 @@ description: Develop and test Screenpipe Windows-native changes on a disposable 
 
 # Develop Screenpipe on Windows
 
-Use a disposable VM created from the validated Screenpipe Windows dev image for
-all Windows-native work. The image includes the desktop, Codex, build toolchain,
-native caches, and evidence tooling. Read
+For this personal-use fork, Windows-native development and testing may run on
+an existing user-authorized Windows machine or VM after verifying its native
+toolchain. A validated disposable image is optional, not a prerequisite.
+Use the repository-supported build/test scripts and retain their machine-wide
+queue and sccache requirements. Verify Git, Bun, Rust/Cargo, MSVC with a Windows
+SDK, CMake, Ninja, LLVM/libclang, and sccache before native validation. Report
+missing prerequisites or failed checks rather than claiming tests passed.
+Preserve existing recordings, user settings, and unrelated work; do not shut
+down or clean credentials from the user's existing machine.
+
+The optional disposable-image workflow includes the desktop, Codex, build
+toolchain, native caches, and evidence tooling. Read
 [`references/dev-image.md`](references/dev-image.md) completely before creating,
 updating, or using the image.
 
@@ -23,10 +32,10 @@ There is no inbound RDP rule, operator desktop session, or host-held agent.
 Do not cross-compile and present that as Windows evidence.
 
 Never develop or test on the live release builder, and never clone it as a
-per-task fallback. If no validated dev image exists, stop and report that the
-one-time image build is required.
+per-task fallback. A validated image is required only when choosing the
+optional disposable-image workflow; it does not block existing-machine work.
 
-## Shared workflow
+## Optional disposable-image workflow
 
 1. Record the exact source worktree, base SHA, acceptance invariant, forbidden
    actions, and cleanup target. Preserve unrelated user changes.
