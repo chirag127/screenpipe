@@ -64,7 +64,10 @@ it("shows an incomplete pipeline as resumable without claiming the catalog saved
 it("shows actual reviewed coverage after reload rather than calling yesterday's batch current", () => {
   render(<WorkflowRunProgress active={false} updatedAt="2026-09-17T17:55:00Z" checkedThrough="2026-09-16T21:08:00Z" changes={{created:0,updated:0}} analyze={vi.fn()} />);
   expect(screen.getByRole("status")).toHaveTextContent("No changes found");
-  expect(screen.getByRole("status")).toHaveTextContent("Sep 16");
+  const reviewed = new Date("2026-09-16T21:08:00Z").toLocaleString([], {
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+  });
+  expect(screen.getByRole("status")).toHaveTextContent(reviewed);
   fireEvent.click(screen.getByRole("button",{name:/Show agent activity/}));
   expect(screen.getByRole("region",{name:"Agent activity"})).toHaveTextContent("Data reviewed through");
   expect(screen.queryByText(/Waiting for the next agent/)).not.toBeInTheDocument();

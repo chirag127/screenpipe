@@ -38,6 +38,7 @@ import { isPrimaryWindow } from "@/lib/utils/is-primary-window";
 import { commands } from "@/lib/utils/tauri";
 import { EnterpriseLicensePrompt } from "@/components/enterprise-license-prompt";
 import { useGT } from "gt-react";
+import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
 
 
 const E2E_ACCOUNT_USER_KEY = "screenpipe_e2e_account_user";
@@ -268,7 +269,6 @@ export function AppEntitlementGate({
     !devBypass &&
     !devLoginSkip &&
     !isManagedDeployment &&
-    Boolean(user?.token) &&
     enterpriseAccount?.requires_enterprise_app === true &&
     (!hasConsumerSubscription ||
       enterpriseAccount.restrict_consumer_build_access === true);
@@ -276,17 +276,15 @@ export function AppEntitlementGate({
   // Onboarding owns ordinary consumer sign-in and Enterprise-build auth.
   // Once build detection confirms this is the consumer app, however, a
   // restricted enterprise member must not advance into consumer setup.
-  const shouldGate = authenticationStatus === "not_required"
-    ? false
-    : isOnboardingRoute
+  const shouldGate = isOnboardingRoute
     ? isManagedDeploymentResolved && shouldGateForEnterpriseApp
     : !isManagedDeploymentResolved
       ? true
       : isManagedDeployment
         ? !isManagedAuthenticated
         : shouldGateForEnterpriseApp ||
-          shouldGateForConsumerLogin ||
-          shouldGateForUnknownConsumerPolicy;
+          (!(PERSONAL_LOCAL_BUILD || authenticationStatus === "not_required") &&
+            (shouldGateForConsumerLogin || shouldGateForUnknownConsumerPolicy));
   const enterpriseAuthenticationPending =
     isManagedDeployment && authenticationState === "checking";
   const email = user?.email || "this account";

@@ -171,6 +171,9 @@ fn server_access_policy(
 }
 
 pub(crate) fn server_access_allowed(app: &tauri::AppHandle, store: &SettingsStore) -> bool {
+    if crate::personal_local_build() {
+        return !store.requires_enterprise_app_for_consumer();
+    }
     let startup_authentication = app
         .try_state::<crate::startup_auth::AuthenticationStatus>()
         .map(|status| *status)
@@ -199,6 +202,9 @@ pub(crate) fn server_access_allowed(app: &tauri::AppHandle, store: &SettingsStor
 /// Enterprise builds keep their native entitlement guard, and consumer builds
 /// still reject accounts that are required to use an enterprise binary.
 pub(crate) fn recording_access_allowed(app: &tauri::AppHandle, store: &SettingsStore) -> bool {
+    if crate::personal_local_build() {
+        return !store.requires_enterprise_app_for_consumer();
+    }
     let trial_activation_paywall = !crate::should_skip_onboarding()
         && OnboardingStore::get(app)
             .ok()
@@ -405,7 +411,7 @@ pub(crate) fn refresh_history_access_policy(
 ) {
     policy.set_last_24_hours(history_access_restricted(
         cfg!(feature = "enterprise-build"),
-        settings.is_free_or_unattributed_user(),
+        settings.restricts_paid_local_features(),
     ));
 }
 

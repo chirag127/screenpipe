@@ -13,6 +13,38 @@ Use the source-build instructions in [`CONTRIBUTING.md`](../../CONTRIBUTING.md):
 Run the Tauri commands from this directory, not the repository root. Product
 usage documentation is available at [docs.screenpi.pe](https://docs.screenpi.pe/getting-started).
 
+## Personal noncommercial local source builds
+
+For personal noncommercial use permitted by [`LICENSE.md`](../../LICENSE.md),
+this fork has an opt-in **build-time switch**, not an in-app toggle. Run these
+PowerShell commands from `apps/screenpipe-app-tauri`:
+
+```powershell
+# Enable personal-local policy for both frontend and native compilation.
+$env:SCREENPIPE_PERSONAL_LOCAL_BUILD = "1"
+bun run build:tauri:dev
+```
+
+To restore normal consumer policy, rebuild with the switch disabled:
+
+```powershell
+$env:SCREENPIPE_PERSONAL_LOCAL_BUILD = "0"
+bun run build:tauri:dev
+```
+
+Keep the variable set for the entire build so Next.js and Rust embed the same
+policy. Changing it when launching an already built binary does not change
+that binary. Do not combine personal-local mode with Enterprise builds.
+
+This mode permits account-free local recording, full local history, and local
+scheduled tasks without the consumer two-task cap. Permission setup, capture
+privacy exclusions, pause controls, local API authentication, and Enterprise
+account restrictions still apply. It does not grant or fabricate a subscription:
+hosted inference, sync, integrations, and other cloud services still require
+their normal credentials and authorization. Configure a local model or your own
+provider credentials separately. This is not permission for commercial use,
+redistribution as a commercial service, or bypassing hosted authorization.
+
 ## Workflows integration preview
 
 The workspace menu in `/home` switches between Chat and Workflows. In the

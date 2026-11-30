@@ -68,6 +68,7 @@ import {
   isFreeOrUnattributedUser,
   type AppUser,
 } from "@/lib/app-entitlement";
+import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
 import { useSettings } from "@/lib/hooks/use-settings";
 import { useEnterpriseBuildStatus } from "@/lib/hooks/use-is-enterprise-build";
 import { useTauriEvent } from "@/lib/hooks/use-tauri-event";
@@ -312,7 +313,7 @@ export function effectiveActivityRange(
 ): TimeRange | null {
   return effectiveActivityRangeForAccess(
     range,
-    !isEnterpriseBuild && isFreeOrUnattributedUser(user),
+    !PERSONAL_LOCAL_BUILD && !isEnterpriseBuild && isFreeOrUnattributedUser(user),
     now,
   );
 }
@@ -1445,7 +1446,7 @@ export function ActivityLedger({
   const activityUser = settings.user as AppUser | null | undefined;
   const activityHistoryRestricted =
     !enterpriseBuild.isEnterprise &&
-    isFreeOrUnattributedUser(activityUser);
+    !PERSONAL_LOCAL_BUILD && isFreeOrUnattributedUser(activityUser);
   useEffect(() => {
     if (
       activityHistoryRestricted &&

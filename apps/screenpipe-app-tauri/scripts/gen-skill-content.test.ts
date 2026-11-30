@@ -41,8 +41,8 @@ describe("generated skill content", () => {
       readFile(path.join(skillsRoot, "screenpipe-cli/SKILL.md"), "utf8"),
     ]);
 
-    expect(SCREENPIPE_API_SKILL_MD).toBe(apiSkill);
-    expect(SCREENPIPE_CLI_SKILL_MD).toBe(cliSkill);
+    expect(SCREENPIPE_API_SKILL_MD).toBe(apiSkill.replace(/\r\n/g, "\n"));
+    expect(SCREENPIPE_CLI_SKILL_MD).toBe(cliSkill.replace(/\r\n/g, "\n"));
   });
 });
 

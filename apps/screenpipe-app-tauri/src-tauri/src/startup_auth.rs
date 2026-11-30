@@ -260,7 +260,8 @@ fn classify_authentication(
 /// Shared Consumer/Enterprise bootstrap resolver. Signup-free builds take the
 /// immediate branch; otherwise only the build-specific credential check varies.
 fn resolve(app: &tauri::AppHandle, settings: &mut SettingsStore) -> AuthenticationStatus {
-    let status = classify_authentication(!crate::should_skip_onboarding(), || {
+    let status = classify_authentication(
+        !crate::personal_local_build() && !crate::should_skip_onboarding(), || {
         if cfg!(feature = "enterprise-build") {
             let authenticated = crate::enterprise_sync::authorize_startup(app);
             // Enterprise verification also persists the recording policy.
