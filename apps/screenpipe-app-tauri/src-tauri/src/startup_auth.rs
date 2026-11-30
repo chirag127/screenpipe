@@ -260,7 +260,12 @@ fn classify_authentication(
 /// Shared Consumer/Enterprise bootstrap resolver. Signup-free builds take the
 /// immediate branch; otherwise only the build-specific credential check varies.
 fn resolve(app: &tauri::AppHandle, settings: &mut SettingsStore) -> AuthenticationStatus {
-    let status = classify_authentication(!crate::should_skip_onboarding(), || {
+    // Personal-local builds are signup-free unless workspace membership or a
+    // managed deployment selects managed mode, which keeps native verification.
+    let signup_required = !(crate::personal_local_build()
+        && !crate::app_mode::for_settings(settings))
+        && !crate::should_skip_onboarding();
+    let status = classify_authentication(signup_required, || {
         if !crate::app_mode::for_settings(settings) {
             refresh_consumer_account(app, settings);
         }

@@ -1360,7 +1360,8 @@ impl OnboardingStore {
     /// first valid summary and the card-backed trial. Settings and connection
     /// setup are explicitly exempted by the window/router callers.
     pub fn blocks_trial_activation_app(&self) -> bool {
-        self.trial_activation_fresh_install
+        !crate::personal_local_build()
+            && self.trial_activation_fresh_install
             && self.is_completed
             && matches!(
                 self.current_step.as_deref(),
@@ -1372,7 +1373,8 @@ impl OnboardingStore {
     /// only after that result has actually rendered and the durable paywall
     /// sentinel is written.
     pub fn blocks_trial_activation_recording(&self) -> bool {
-        self.trial_activation_fresh_install
+        !crate::personal_local_build()
+            && self.trial_activation_fresh_install
             && self.is_completed
             && self.current_step.as_deref() == Some(TRIAL_ACTIVATION_PAYWALL_STEP)
     }
@@ -2559,16 +2561,7 @@ impl SettingsStore {
         {
             config.port = p;
         }
-        match self.local_plan_policy() {
-            LocalPlanPolicy::VerifiedFree => {
-                config.max_non_template_pipes = Some(2);
-            }
-            LocalPlanPolicy::Unknown => {
-                // Unknown must never inherit paid/unlimited behavior.
-                config.max_non_template_pipes = Some(2);
-            }
-            LocalPlanPolicy::VerifiedPaid => {}
-        }
+        config.max_non_template_pipes = self.restricts_paid_local_features().then_some(2);
         config
     }
 
@@ -2675,7 +2668,7 @@ impl SettingsStore {
     }
 
     pub(crate) fn restricts_paid_local_features(&self) -> bool {
-        self.is_free_or_unattributed_user()
+        !crate::personal_local_build() && self.is_free_or_unattributed_user()
     }
 
     pub(crate) fn has_account_identity(&self) -> bool {
@@ -4167,18 +4160,20 @@ mod tests {
 
         assert_eq!(store.local_plan_policy(), LocalPlanPolicy::Unknown);
         assert!(store.is_free_or_unattributed_user());
-        assert!(store.restricts_paid_local_features());
+        assert_eq!(store.restricts_paid_local_features(), !crate::personal_local_build());
         let config = store.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
-        assert_eq!(config.max_non_template_pipes, Some(2));
+        assert_eq!(config.max_non_template_pipes, (!crate::personal_local_build()).then_some(2));
+        assert!(!store.has_current_app_entitlement());
     }
 
     #[test]
     fn missing_identity_is_still_pipe_limited() {
         let store = SettingsStore::default();
         assert_eq!(store.local_plan_policy(), LocalPlanPolicy::Unknown);
-        assert!(store.restricts_paid_local_features());
+        assert_eq!(store.restricts_paid_local_features(), !crate::personal_local_build());
         let config = store.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
-        assert_eq!(config.max_non_template_pipes, Some(2));
+        assert_eq!(config.max_non_template_pipes, (!crate::personal_local_build()).then_some(2));
+        assert!(!store.has_current_app_entitlement());
     }
 
     #[test]
@@ -4264,6 +4259,11 @@ mod tests {
             "restrict_consumer_build_access": true,
         }));
         assert!(store.requires_enterprise_app_for_consumer());
+        store.user.enterprise_account = Some(json!({
+            "requires_enterprise_app": false,
+            "restrict_consumer_build_access": true
+        }));
+        assert!(!store.requires_enterprise_app_for_consumer());
     }
 
     #[test]

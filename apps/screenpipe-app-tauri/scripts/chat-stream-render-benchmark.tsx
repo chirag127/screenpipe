@@ -154,7 +154,8 @@ async function main() {
     configurable: true,
     value: React,
   });
-  const { act, cleanup, render } = await import("@testing-library/react");
+  const { act, cleanup } = await import("@testing-library/react");
+  const { render } = await import("@/lib/i18n/test-utils");
   const { MessageContent } =
     await import("@/components/chat/standalone/message-content");
   const snapshots = streamingSnapshots();
@@ -291,7 +292,7 @@ async function main() {
   }
 }
 
-void main().catch((error) => {
+await main().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

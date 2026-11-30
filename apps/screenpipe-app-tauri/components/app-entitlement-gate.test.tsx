@@ -91,6 +91,10 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ label: mocks.windowLabel }),
 }));
 
+const personalBuild = vi.hoisted(() => ({ PERSONAL_LOCAL_BUILD: false }));
+vi.mock("@/lib/personal-local-build", () => personalBuild);
+afterEach(() => { personalBuild.PERSONAL_LOCAL_BUILD = false; });
+
 import { AppEntitlementGate } from "./app-entitlement-gate";
 import { normalizeAppUser } from "@/lib/app-entitlement";
 
@@ -171,6 +175,48 @@ describe("AppEntitlementGate", () => {
     view.rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     await waitFor(() => expect(mocks.spawnScreenpipe).toHaveBeenCalledTimes(1), { timeout: 2000 });
+  });
+
+  it.each([false, true])("personal=%s keeps managed authentication mandatory even with not_required startup", (personal) => {
+    personalBuild.PERSONAL_LOCAL_BUILD = personal;
+    mocks.enterprise.isManagedDeployment = true;
+    mocks.enterprise.isManagedAuthenticated = false;
+    mocks.enterprise.authenticationState = "choice";
+    render(<AppEntitlementGate authenticationStatus="not_required">{protectedApp}</AppEntitlementGate>);
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Enterprise access" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+  });
+
+  it.each([false, true])("personal=%s controls account-free consumer access without granting cloud access", (personal) => {
+    personalBuild.PERSONAL_LOCAL_BUILD = personal;
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    expect(screen.queryByTestId("protected-app") !== null).toBe(personal);
+    expect(mocks.state.user).toBeNull();
+    expect(mocks.loadUser).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("personal=%s enforces cached enterprise restrictions without a token", (personal) => {
+    personalBuild.PERSONAL_LOCAL_BUILD = personal;
+    mocks.state.user = baseUser({
+      token: undefined,
+      enterprise_account: {
+        requires_enterprise_app: true,
+        restrict_consumer_build_access: true,
+      },
+    });
+    render(<AppEntitlementGate authenticationStatus="not_required">{protectedApp}</AppEntitlementGate>);
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Workspace access required" })).toBeInTheDocument();
+  });
+
+  it("personal mode preserves enterprise authentication", () => {
+    personalBuild.PERSONAL_LOCAL_BUILD = true;
+    mocks.enterprise.isManagedDeployment = true;
+    mocks.enterprise.isManagedAuthenticated = false;
+    mocks.enterprise.authenticationState = "choice";
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
   });
 
   it("lets the explicit dev login-skip build reach the app without a user", () => {

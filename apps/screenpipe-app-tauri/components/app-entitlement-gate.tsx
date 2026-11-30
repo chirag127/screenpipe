@@ -39,6 +39,7 @@ import { commands } from "@/lib/utils/tauri";
 import { SwitchToPersonalAccount } from "@/components/switch-to-personal-account";
 import { StartupLoader } from "@/components/startup-loader";
 import { useGT } from "gt-react";
+import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
 
 
 const E2E_ACCOUNT_USER_KEY = "screenpipe_e2e_account_user";
@@ -240,23 +241,30 @@ export function AppEntitlementGate({
   const shouldGateForEnterpriseLogin =
     isManagedDeployment &&
     (authenticationState === "account" || needsManagedAccountSession);
+  // Personal-local builds and signup-free startup do not require a consumer
+  // account or verified plan; they never grant cloud access either.
+  const consumerAccountGatesBypassed =
+    PERSONAL_LOCAL_BUILD || authenticationStatus === "not_required";
   const shouldGateForConsumerLogin =
     !devBypass &&
     !devLoginSkip &&
     !isManagedDeployment &&
+    !consumerAccountGatesBypassed &&
     !user?.token &&
     !tokenPending;
   const shouldGateForUnknownConsumerPolicy =
     !devBypass &&
     !devLoginSkip &&
     !isManagedDeployment &&
+    !consumerAccountGatesBypassed &&
     Boolean(user) &&
     localPlanPolicy === "unknown";
   const shouldGateForEnterpriseApp =
     !devBypass &&
     !devLoginSkip &&
     !isManagedDeployment &&
-    Boolean(user?.token) &&
+    // Cached workspace restrictions still apply when consumer sign-in is bypassed.
+    (Boolean(user?.token) || consumerAccountGatesBypassed) &&
     enterpriseAccount?.requires_enterprise_app === true;
   const shouldGateForOrgSeat =
     !devBypass &&
@@ -272,10 +280,12 @@ export function AppEntitlementGate({
     !isManagedDeployment &&
     Boolean(user?.token) &&
     !shouldGateForEnterpriseApp &&
+    !consumerAccountGatesBypassed &&
     deviceLimitExceeded;
   const shouldGateForBasicDomain =
     !devBypass && !devLoginSkip && !isManagedDeployment &&
     Boolean(user?.token) && !shouldGateForEnterpriseApp &&
+    !consumerAccountGatesBypassed &&
     user?.subscription_plan === "standard" &&
     user.recording_block_reason === "basic_domain_limit";
   const shouldGateForEntitlement = shouldGateForUnknownConsumerPolicy;
@@ -283,9 +293,9 @@ export function AppEntitlementGate({
   // Once build detection confirms this is the consumer app, however, a
   // restricted enterprise member or a shadow-seat corporate signup must not
   // advance into standalone consumer setup.
-  const shouldGate = authenticationStatus === "not_required"
-    ? false
-    : isOnboardingRoute
+  // Signup-free startup and personal-local builds skip consumer account and
+  // plan gates (folded into the flags above), never workspace or managed auth.
+  const shouldGate = isOnboardingRoute
     ? isManagedDeploymentResolved &&
       (shouldGateForEnterpriseApp || shouldGateForOrgSeat || shouldGateForBasicDomain)
     : !isManagedDeploymentResolved

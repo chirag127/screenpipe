@@ -560,7 +560,7 @@ fn activity_history_is_restricted(app: &AppHandle) -> bool {
 }
 
 fn settings_restrict_activity_history(settings: &SettingsStore, is_enterprise_build: bool) -> bool {
-    !is_enterprise_build && settings.is_free_or_unattributed_user()
+    !is_enterprise_build && settings.restricts_paid_local_features()
 }
 
 pub(crate) fn provider_config(

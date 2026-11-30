@@ -80,7 +80,7 @@ export async function extractNative(root, policy = translationPolicy) {
       const id = digest(english).slice(0, 16);
       if (messages[id] && messages[id] !== english) throw new Error("Native localization hash collision");
       messages[id] = english;
-      metadata[id] = { context: `Native desktop interface: ${file}` };
+      metadata[id] = { context: `Native desktop interface: ${file.replaceAll("\\", "/")}` };
     }
   }
   for (const [key, english] of Object.entries(await permissionDescriptions(root))) {

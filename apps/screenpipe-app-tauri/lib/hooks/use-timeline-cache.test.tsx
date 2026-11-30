@@ -5,6 +5,14 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const personalBuild = vi.hoisted(() => ({ PERSONAL_LOCAL_BUILD: false }));
+vi.mock("@/lib/personal-local-build", () => personalBuild);
+afterEach(() => { personalBuild.PERSONAL_LOCAL_BUILD = false; });
+it("personal local history does not classify an anonymous user as paid", () => {
+  personalBuild.PERSONAL_LOCAL_BUILD = true;
+  expect(shouldRestrictTimelineHistory(undefined, false)).toBe(false);
+});
+
 const fs = vi.hoisted(() => ({
   exists: vi.fn().mockResolvedValue(true),
   remove: vi.fn().mockResolvedValue(undefined),

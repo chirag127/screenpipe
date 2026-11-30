@@ -7,6 +7,7 @@
 const DEFAULT_OPENAI_COMPATIBLE_ENDPOINT = "http://127.0.0.1:8080";
 
 import React, { useEffect, useState, useMemo, useCallback, useRef } from "react";
+import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
 import { useEventListener } from "@/lib/hooks/use-event-listener";
 import { useInterval } from "@/lib/hooks/use-interval";
 import { useSettingsIndexDriftCheck, type SettingsField } from "./settings-search";
@@ -2871,6 +2872,16 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                 </Select>
               </div>
             </div>
+            {PERSONAL_LOCAL_BUILD && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                For local transcription, choose an Offline engine above. Model files may
+                download when you apply the choice; Whisper Tiny uses fewer resources.
+                AI chat presets do not configure transcription. OpenAI Compatible requires
+                a separately running transcription server. Cloud choices still require
+                their usual account or API credentials. Live meeting notes have a separate
+                provider setting below; choose Current transcription engine to use this choice.
+              </p>
+            )}
             {audioEngineResolution.fallbackReason && (
               <Alert
                 data-testid="audio-engine-fallback-alert"

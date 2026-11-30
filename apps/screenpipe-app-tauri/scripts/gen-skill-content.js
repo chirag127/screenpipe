@@ -43,7 +43,7 @@ async function main() {
 	let body = ''
 	try {
 		for (const [name, src] of Object.entries(SOURCES)) {
-			const content = await readFile(src, 'utf8')
+			const content = (await readFile(src, 'utf8')).replace(/\r\n/g, '\n')
 			// JSON.stringify yields a safe double-quoted JS string literal (handles
 			// backticks, ${}, newlines, quotes) with no template-literal escaping.
 			body += `export const ${name} = ${JSON.stringify(content)};\n\n`

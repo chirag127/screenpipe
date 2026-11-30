@@ -9,6 +9,7 @@ import type { PostHog } from "posthog-js";
 import { syncPostHogIdentity } from "@/lib/posthog-identity";
 
 const mocks = vi.hoisted(() => ({
+  personalLocalBuild: false,
   enterprisePolicy: {
     isManagedDeployment: true,
     isManagedDeploymentResolved: true,
@@ -83,6 +84,12 @@ vi.mock("@/lib/workflows/entry-preference", () => ({ saveProductMode: mocks.save
 vi.mock("@/lib/workflows/desktop-platform", () => ({ desktopWorkflowsPlatform: {
   loadWorkProfile: mocks.loadWorkProfile, saveWorkProfile: mocks.saveWorkProfile,
 } }));
+
+vi.mock("@/lib/personal-local-build", () => ({
+  get PERSONAL_LOCAL_BUILD() { return mocks.personalLocalBuild; },
+}));
+
+afterEach(() => { mocks.personalLocalBuild = false; });
 
 vi.mock("@/components/ui/use-toast", () => ({
   useToast: () => ({ toast: vi.fn() }),
@@ -301,6 +308,32 @@ describe("enterprise onboarding authentication", () => {
       funnel_version: "onboarding_ui_v2",
       step: "started",
     });
+  });
+
+  it("preserves sign-in in personal-local builds", async () => {
+    mocks.personalLocalBuild = true;
+    mocks.enterprisePolicy.isManagedDeployment = false;
+    render(<OnboardingPage />);
+    expect(await screen.findByText("regular sign in")).toBeInTheDocument();
+    expect(screen.queryByText("plan selection")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue locally without an account" })).toBeInTheDocument();
+  });
+
+  it("preserves enterprise authentication in personal-local builds", async () => {
+    mocks.personalLocalBuild = true;
+    mocks.enterprisePolicy.authenticationState = "license_key";
+    render(<OnboardingPage />);
+    expect(await screen.findByText("enterprise key form")).toBeInTheDocument();
+  });
+
+  it("personal-local restores a saved plan step to permissions without claiming an account", async () => {
+    mocks.personalLocalBuild = true;
+    mocks.enterprisePolicy.isManagedDeployment = false;
+    onboardingData.currentStep = "plan";
+    render(<OnboardingPage />);
+    await waitFor(() => expect(screen.queryByText("regular sign in")).not.toBeInTheDocument());
+    expect(screen.queryByText("plan selection")).not.toBeInTheDocument();
+    expect(mocks.settings.user?.token).toBeFalsy();
   });
 
   it("restores the plan controller after hosted checkout returns", async () => {

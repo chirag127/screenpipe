@@ -180,6 +180,11 @@ fn server_access_policy(
 }
 
 pub(crate) fn server_access_allowed(app: &tauri::AppHandle, store: &SettingsStore) -> bool {
+    // Personal-local consumer mode is account-free; managed mode (workspace
+    // membership or deployment) still takes the native enterprise checks.
+    if crate::personal_local_build() && !crate::app_mode::for_settings(store) {
+        return true;
+    }
     let startup_authentication = app
         .try_state::<crate::startup_auth::AuthenticationStatus>()
         .map(|status| *status)
@@ -207,6 +212,11 @@ pub(crate) fn server_access_allowed(app: &tauri::AppHandle, store: &SettingsStor
 /// Personal accounts may record on a verified free plan. Managed accounts and
 /// deployments require native organization policy and seat authorization.
 pub(crate) fn recording_access_allowed(app: &tauri::AppHandle, store: &SettingsStore) -> bool {
+    // Personal-local consumer mode is account-free; managed mode (workspace
+    // membership or deployment) still takes the native enterprise checks.
+    if crate::personal_local_build() && !crate::app_mode::for_settings(store) {
+        return true;
+    }
     if !crate::app_mode::for_settings(store) && basic_domain_blocks_capture(&store.user) {
         return false;
     }
@@ -425,7 +435,7 @@ pub(crate) fn refresh_history_access_policy(
 ) {
     policy.set_last_24_hours(history_access_restricted(
         crate::app_mode::for_settings(settings),
-        settings.is_free_or_unattributed_user(),
+        settings.restricts_paid_local_features(),
     ));
 }
 

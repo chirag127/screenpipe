@@ -8,6 +8,7 @@ import { desktopCompiler } from "./scripts/i18n/compiler.mjs";
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+    env: { NEXT_PUBLIC_SCREENPIPE_PERSONAL_LOCAL_BUILD: process.env.SCREENPIPE_PERSONAL_LOCAL_BUILD === '1' ? '1' : '0' },
     transpilePackages: ['@screenpipe/workflows-ui'],
   webpack: (config) => {
     const mode = localizationMode();
