@@ -137,6 +137,9 @@ jobs:
       - name: Run screen OCR confidence regression tests
         run: cargo test --locked -p screenpipe-screen --lib confidence_
 
+      - name: Run screen library tests
+        run: cargo test --locked -p screenpipe-screen --lib
+
       - name: Run cargo tests
         run: cargo test --workspace --exclude screenpipe-rfdetr-mlx
 
