@@ -2662,7 +2662,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_enterprise_build_bypasses_missing_consumer_plan_evidence() {
+    fn history_access_respects_enterprise_and_personal_build_policy() {
         let mut enterprise = SettingsStore::default();
         enterprise.user.enterprise_account = Some(json!({
             "org_name": "Acme",
@@ -2670,15 +2670,18 @@ mod tests {
             "requires_enterprise_app": true
         }));
 
-        assert!(settings_restrict_activity_history(&enterprise, false));
+        assert_eq!(
+            settings_restrict_activity_history(&enterprise, false),
+            !crate::personal_local_build()
+        );
         assert!(!settings_restrict_activity_history(
             &SettingsStore::default(),
             true,
         ));
-        assert!(settings_restrict_activity_history(
-            &SettingsStore::default(),
-            false,
-        ));
+        assert_eq!(
+            settings_restrict_activity_history(&SettingsStore::default(), false),
+            !crate::personal_local_build()
+        );
     }
 
     #[test]

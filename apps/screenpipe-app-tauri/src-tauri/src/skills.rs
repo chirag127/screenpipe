@@ -1501,6 +1501,8 @@ fn validate_repo(repo: &str) -> Result<(), String> {
     let parts: Vec<&str> = repo.split('/').collect();
     let ok = |s: &str| {
         !s.is_empty()
+            && s != "."
+            && s != ".."
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
@@ -2098,7 +2100,11 @@ pub(crate) mod tests {
         assert!(validate_repo("openai/skills").is_ok());
         assert!(validate_repo("a/b/c").is_err());
         assert!(validate_repo("noslash").is_err());
-        assert!(validate_repo("../etc").is_err());
+        for repo in ["../etc", "./etc", "owner/..", "owner/."] {
+            assert!(validate_repo(repo).is_err(), "accepted traversal repo: {repo}");
+        }
+        assert!(validate_repo("owner/repo.name").is_ok());
+        assert!(validate_repo("owner/.github").is_ok());
         assert!(validate_repo("owner/").is_err());
         assert!(validate_repo("owner/ name").is_err());
         assert!(validate_repo("ev:l/x").is_err());
