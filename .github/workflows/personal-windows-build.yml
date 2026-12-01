@@ -64,9 +64,14 @@ jobs:
         run: bun run test
       - name: Native tests through supported queue
         working-directory: apps/screenpipe-app-tauri
+        env:
+          # libsamplerate-sys expects the MSVC library under build/<profile>.
+          CMAKE_GENERATOR: 'Ninja Multi-Config'
         run: bun run test:tauri
       - name: Build personal debug-dev app through supported queue
         working-directory: apps/screenpipe-app-tauri
+        env:
+          CMAKE_GENERATOR: 'Ninja Multi-Config'
         run: bun run build:tauri:dev
       - name: Stage runtime and source manifest
         run: bun .github/scripts/personal-windows-artifact.ts

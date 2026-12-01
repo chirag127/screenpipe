@@ -63,6 +63,9 @@ test('workflow is manual fork-only, read-only, queued and never publishes releas
   const commands = job.steps.map((s: any) => s.run ?? '').join('\n');
   expect(commands).toContain('bun run test:tauri');
   expect(commands).toContain('bun run build:tauri:dev');
+  for (const command of ['bun run test:tauri', 'bun run build:tauri:dev']) {
+    expect(job.steps.find((s: any) => s.run === command).env.CMAKE_GENERATOR).toBe('Ninja Multi-Config');
+  }
   expect(commands).not.toMatch(/cargo build|cargo test|gh release|git push|latest\.json/);
   expect(job.steps.find((s: any) => s.uses === 'actions/upload-artifact@v4').with['if-no-files-found']).toBe('error');
 });
