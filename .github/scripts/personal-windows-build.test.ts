@@ -57,6 +57,9 @@ test('workflow is manual fork-only, read-only, queued and never publishes releas
   expect(job.if).toContain('private == false');
   expect(job['runs-on']).toBe('windows-2022');
   expect(job.env.SCREENPIPE_PERSONAL_LOCAL_BUILD).toBe('1');
+  expect(job.env.CMAKE_POLICY_DEFAULT_CMP0141).toBe('NEW');
+  expect(job.env.CMAKE_MSVC_DEBUG_INFORMATION_FORMAT).toBe('Embedded');
+  expect(job.steps.some((s: any) => s.uses === 'mozilla-actions/sccache-action@v0.0.9')).toBe(true);
   const commands = job.steps.map((s: any) => s.run ?? '').join('\n');
   expect(commands).toContain('bun run test:tauri');
   expect(commands).toContain('bun run build:tauri:dev');
