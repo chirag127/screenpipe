@@ -68,6 +68,32 @@ GitHub ruleset `Human-only app publication tags` protects `app-v*` and `app-beta
 
 AI agents must not operate the admin UI, call its publication endpoint, approve the environment, or weaken the tag ruleset.
 
+## Personal fork private-release exception
+
+The fork owner explicitly authorized automated personal-use releases only in
+`chirag127/screenpipe-releases`. Before any release write, verify that the target
+repository is still private. Use a `personal-*` tag, never an `app-v*` or
+`app-beta-v*` tag. Publish only artifacts from a successful, exact-SHA personal
+build after checking their source manifest and checksums; describe unsigned
+`debug-dev` builds accurately rather than presenting them as signed installers.
+Do not upload credentials, recordings, user settings, or local environment files.
+
+Before packaging a downloaded personal artifact, run the verifier from the trusted
+source checkout (not from inside the download):
+
+```text
+bun .github/scripts/verify-personal-artifact.ts <absolute-artifact-directory> <full-source-sha> <successful-run-id>
+```
+
+The verifier checks build identity, every file checksum, and rejects extra files
+and symbolic links. It does not attest GitHub run success or repository privacy;
+check those independently before creating the private release. Keep the source
+manifest and checksum list in the release archive.
+
+This exception does not authorize public releases, upstream publication, updater
+pointer changes, subscriber notifications, protected-environment approvals, or
+changes to publication rulesets. Hosted service authorization remains unchanged.
+
 ## Emergency stop
 
 To stop artifact uploads as well as publication, delete or rotate repository secret `RELEASE_UPLOAD_TOKEN`. This does not alter already published updater pointers.
