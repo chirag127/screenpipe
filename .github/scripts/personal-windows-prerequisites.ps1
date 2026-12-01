@@ -19,6 +19,11 @@ Copy-Item "$downloads/ort/runtimes/win-x64/native/onnxruntime.lib" $lib
 Copy-Item "$downloads/dml/bin/x64-win/DirectML.dll" $lib
 & "$env:GITHUB_WORKSPACE/.github/scripts/setup-vulkan-windows.ps1" -Architecture x64 -StageRuntimeDirectory $lib
 Copy-Item "$lib/VulkanRT-License.txt" $root
+foreach ($runtime in @('onnxruntime.dll', 'onnxruntime.lib', 'DirectML.dll')) {
+    if (-not (Test-Path (Join-Path $lib $runtime) -PathType Leaf)) { throw "Missing staged ONNX runtime: $runtime" }
+}
+# The audio build script otherwise downloads obsolete ORT 1.22 despite this staged runtime.
+"SCREENPIPE_SKIP_ONNX_DOWNLOAD=1" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 "ORT_STRATEGY=system" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 "ORT_LIB_LOCATION=$lib" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 "ORT_PREFER_DYNAMIC_LINK=1" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
