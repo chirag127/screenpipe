@@ -6,6 +6,29 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// Low-rate screenshot acquisition default; independent of HD's encoded fps.
+pub const DEFAULT_SCREENSHOT_FRAME_RATE: u32 = 2;
+/// Positive CMTime timescales use signed 32-bit integers.
+pub const MAX_SCREENSHOT_FRAME_RATE: u32 = i32::MAX as u32;
+
+fn default_screenshot_frame_rate() -> u32 {
+    DEFAULT_SCREENSHOT_FRAME_RATE
+}
+
+fn deserialize_screenshot_frame_rate<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let fps = u32::deserialize(deserializer)?;
+    // CMTime's timescale is a positive signed 32-bit integer. These are native
+    // representation boundaries, not a product capture-rate ceiling.
+    if fps == 0 || fps > MAX_SCREENSHOT_FRAME_RATE {
+        return Err(serde::de::Error::custom(format!(
+            "screenshotFrameRate {fps} fps is outside the native range 1..={MAX_SCREENSHOT_FRAME_RATE} fps; select a positive whole frame rate in that range"
+        )));
+    }
+    Ok(fps)
+}
+
 /// The auth-token migration scrubs a JWT-shaped legacy `userId` by persisting
 /// JSON `null`. Keep the historical empty-string sentinel when that store is
 /// read back without accepting nulls for unrelated recording settings.
@@ -167,6 +190,18 @@ impl SemanticContextMode {
     pub const fn includes_computer_use(self) -> bool {
         matches!(self, Self::ComputerUse | Self::Both)
     }
+}
+
+/// Scroll checkpoint frequency, independent of text extraction, image quality and audio.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingDetail {
+    #[default]
+    Auto,
+    LowImpact,
+    Balanced,
+    MoreDetail,
 }
 
 /// One strict hostname rule used by browser capture allowlists and blocklists.
@@ -416,6 +451,11 @@ pub struct RecordingSettings {
     #[serde(rename = "disableScreenshots", default)]
     pub disable_screenshots: bool,
 
+    /// Black out screenshot pixels outside the focused window area, preserving
+    /// monitor dimensions and text coordinates. Off preserves desktop context.
+    #[serde(rename = "focusedWindowScreenshots", default)]
+    pub focused_window_screenshots: bool,
+
     /// Build normalized semantic context from captured accessibility trees.
     /// Experimental and opt-in. False preserves the historical capture path
     /// without starting a parser worker or writing semantic tables.
@@ -445,6 +485,23 @@ pub struct RecordingSettings {
     /// Video quality preset: "low", "balanced", "high", "max".
     #[serde(rename = "videoQuality")]
     pub video_quality: String,
+
+    /// Max width (px) of the macOS screen capture that OCR reads. 0 = native;
+    /// nonzero values below 1280 are raised to 1280. Stored snapshots use the
+    /// smaller of this width and the `videoQuality` width. Other platforms
+    /// always capture native.
+    #[serde(rename = "captureMaxWidth", default)]
+    pub capture_max_width: u32,
+
+    /// Background screenshot acquisition fps, independent of snapshot save
+    /// cadence and HD video fps. Activity-triggered screenshots may request a
+    /// fresh frame. Persisted across recording restarts and applied live.
+    #[serde(
+        rename = "screenshotFrameRate",
+        default = "default_screenshot_frame_rate",
+        deserialize_with = "deserialize_screenshot_frame_rate"
+    )]
+    pub screenshot_frame_rate: u32,
 
     /// Maximum width for stored snapshots. Images wider than this are downscaled
     /// (preserving aspect ratio) before JPEG encoding. 0 = no limit (store at
@@ -616,18 +673,24 @@ pub struct RecordingSettings {
     pub pause_on_drm_content: bool,
 
     /// Skip persisting clipboard rows/content in the UI recorder. Defaults to
-    /// `true` (clipboard DB capture OFF) — passwords / API keys / private keys
-    /// frequently pass through the clipboard. Clipboard operations can still
+    /// `false` in enterprise builds and `true` in consumer builds.
+    /// Clipboard operations can still
     /// wake event-driven capture when `captureOnClipboard` is enabled.
-    #[serde(rename = "disableClipboardCapture", default = "default_true")]
+    #[serde(
+        rename = "disableClipboardCapture",
+        default = "default_disable_input_capture"
+    )]
     pub disable_clipboard_capture: bool,
 
     /// Skip persisting keyboard / typed-text rows in the UI recorder.
-    /// Defaults to `true` (keyboard DB capture OFF). Keyboard events still
-    /// wake event-driven capture, and the accessibility tree + OCR still
+    /// Defaults to `false` in enterprise builds and `true` in consumer builds.
+    /// Keyboard events still wake event-driven capture, and the accessibility tree + OCR still
     /// capture on-screen text so Rewind/Ask keep working.
     /// Opt in to keyboard DB rows via the "Capture keyboard" toggle.
-    #[serde(rename = "disableKeyboardCapture", default = "default_true")]
+    #[serde(
+        rename = "disableKeyboardCapture",
+        default = "default_disable_input_capture"
+    )]
     pub disable_keyboard_capture: bool,
 
     /// Skip persisting mouse-click rows in the UI recorder. Defaults to
@@ -656,10 +719,16 @@ pub struct RecordingSettings {
     /// `frames.accessibility_text`, and `ui_events.text_content`. Raw
     /// secrets are gone after the worker processes the row — that's
     /// the contract of the user-facing "AI PII removal" toggle.
-    /// Off by default; capture path is unaffected either way. See
+    /// On by default in enterprise builds; capture path is unaffected. See
     /// `screenpipe-redact` for the full design.
-    #[serde(rename = "asyncPiiRedaction", default)]
+    #[serde(rename = "asyncPiiRedaction", default = "default_ai_pii_redaction")]
     pub async_pii_redaction: bool,
+
+    /// Wait for AI privacy completion before making recordings available.
+    /// Off by default: redaction runs in the background and records may be
+    /// read or synced before AI processing finishes.
+    #[serde(rename = "requirePiiCompletion", default)]
+    pub require_pii_completion: bool,
 
     /// Strip secrets from coding-agent (pi) session logs at rest. The
     /// agent persists full sessions — bash output, file reads, tool
@@ -672,23 +741,25 @@ pub struct RecordingSettings {
     #[serde(rename = "redactAgentSessionSecrets", default)]
     pub redact_agent_session_secrets: bool,
 
-    /// Enable image-PII redaction on captured screen frames. When
-    /// `true`, the `screenpipe_redact::image::worker` runs alongside
-    /// the text reconciliation worker, scans the `frames` table, runs
-    /// the RF-DETR-Nano detector, and blacks out detected PII regions
-    /// in each JPG (atomic overwrite of the source file). Off by
-    /// default — orthogonal to `async_pii_redaction` (text path),
-    /// independently togglable. Requires the `screenpipe-redact`
-    /// crate to be built with one of the `onnx-*` cargo features and
-    /// the `rfdetr_v8.onnx` model present at `~/.screenpipe/models/`.
-    #[serde(rename = "asyncImagePiiRedaction", default)]
+    /// Enable image-PII redaction on captured screen frames. The image
+    /// worker scans the `frames` table and blacks out detected PII regions
+    /// in each JPG (atomic overwrite of the source file), using `pii_backend`.
+    /// On by default in enterprise builds, independently of text redaction.
+    /// The local backend requires an `onnx-*` cargo feature and the
+    /// `rfdetr_v8.onnx` model at `~/.screenpipe/models/`.
+    #[serde(
+        rename = "asyncImagePiiRedaction",
+        default = "default_ai_pii_redaction"
+    )]
     pub async_image_pii_redaction: bool,
 
     /// Where the AI PII redaction actually runs. One switch flips
     /// BOTH modalities (text + image) because the user-facing
     /// "AI PII removal" toggle is one knob.
     ///
-    /// - `"local"` (default): on-device ONNX models. Privacy by
+    /// Enterprise builds default to `"tinfoil"`; consumer builds default to `"local"`.
+    ///
+    /// - `"local"`: on-device ONNX models. Privacy by
     ///   construction — pixels and text never leave the box. Slower,
     ///   especially on weak hardware (~1-3 s per text row, ~60-180 ms
     ///   per frame).
@@ -799,6 +870,10 @@ pub struct RecordingSettings {
     /// Previously stored in SettingsStore.extra["powerMode"].
     #[serde(rename = "powerMode", default)]
     pub power_mode: Option<String>,
+
+    /// Controls scroll checkpoint frequency without changing text extraction.
+    #[serde(rename = "recordingDetail", default)]
+    pub recording_detail: RecordingDetail,
 
     /// Keep the computer awake while screenpipe is running.
     /// Default off so existing installs keep the OS sleep behavior they chose.
@@ -932,12 +1007,15 @@ impl Default for RecordingSettings {
             vocabulary: vec![],
             disable_vision: false,
             disable_screenshots: false,
+            focused_window_screenshots: false,
             enable_semantic_context: false,
             semantic_context_mode: SemanticContextMode::Memory,
             disable_timeline: false,
             monitor_ids: vec![],
             use_all_monitors: true,
             video_quality: "balanced".to_string(),
+            capture_max_width: 0,
+            screenshot_frame_rate: DEFAULT_SCREENSHOT_FRAME_RATE,
             max_snapshot_width: default_max_snapshot_width(),
             disable_snapshot_compaction: false,
             disable_meeting_detector: false,
@@ -961,15 +1039,16 @@ impl Default for RecordingSettings {
             ignore_incognito_windows: true,
             enhanced_incognito_detection: false,
             pause_on_drm_content: false,
-            disable_clipboard_capture: true,
-            disable_keyboard_capture: true,
+            disable_clipboard_capture: default_disable_input_capture(),
+            disable_keyboard_capture: default_disable_input_capture(),
             disable_click_capture: false,
             record_while_locked: false,
             languages: vec![],
-            use_pii_removal: false,
-            async_pii_redaction: false,
+            use_pii_removal: default_ai_pii_redaction(),
+            async_pii_redaction: default_ai_pii_redaction(),
+            require_pii_completion: false,
             redact_agent_session_secrets: false,
-            async_image_pii_redaction: false,
+            async_image_pii_redaction: default_ai_pii_redaction(),
             pii_backend: default_pii_backend(),
             pii_redaction_labels: default_pii_redaction_labels(),
             pii_redaction_columns: default_pii_redaction_columns(),
@@ -983,6 +1062,7 @@ impl Default for RecordingSettings {
             openai_compatible_raw_audio: false,
             port: 3030,
             power_mode: None,
+            recording_detail: RecordingDetail::Auto,
             keep_computer_awake: false,
             use_chinese_mirror: false,
             analytics_enabled: true,
@@ -996,6 +1076,10 @@ impl Default for RecordingSettings {
             listen_on_lan: false,
         }
     }
+}
+
+fn default_disable_input_capture() -> bool {
+    !cfg!(feature = "enterprise-build")
 }
 
 fn default_true() -> bool {
@@ -1035,8 +1119,16 @@ fn default_pause_extraction_on_input_ms() -> u64 {
     150
 }
 
+fn default_ai_pii_redaction() -> bool {
+    cfg!(feature = "enterprise-build")
+}
+
 fn default_pii_backend() -> String {
-    "local".to_string()
+    if cfg!(feature = "enterprise-build") {
+        "tinfoil".to_string()
+    } else {
+        "local".to_string()
+    }
 }
 
 /// Default redaction allow-list: secrets only. The safety baseline —
@@ -1058,7 +1150,6 @@ fn default_pii_redaction_columns() -> Vec<String> {
         "accessibility_text",
         "accessibility_tree",
         "window_name",
-        "audio_transcription",
         "ui_text_content",
         "ui_element_value",
         "ui_window_title",
@@ -1081,6 +1172,57 @@ fn default_hd_recording_interval_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pii_defaults_follow_build_and_preserve_explicit_choices() {
+        let enterprise = cfg!(feature = "enterprise-build");
+        let defaults = RecordingSettings::default();
+        let missing: RecordingSettings = serde_json::from_str("{}").unwrap();
+        for settings in [defaults, missing] {
+            assert_eq!(settings.use_pii_removal, enterprise);
+            assert_eq!(settings.async_pii_redaction, enterprise);
+            assert_eq!(settings.async_image_pii_redaction, enterprise);
+            assert_eq!(
+                settings.pii_backend,
+                if enterprise { "tinfoil" } else { "local" }
+            );
+        }
+        for enabled in [true, false] {
+            for backend in ["local", "tinfoil"] {
+                let settings: RecordingSettings = serde_json::from_value(serde_json::json!({
+                    "usePiiRemoval": enabled,
+                    "asyncPiiRedaction": enabled,
+                    "asyncImagePiiRedaction": enabled,
+                    "piiBackend": backend,
+                }))
+                .unwrap();
+                assert_eq!(settings.use_pii_removal, enabled);
+                assert_eq!(settings.async_pii_redaction, enabled);
+                assert_eq!(settings.async_image_pii_redaction, enabled);
+                assert_eq!(settings.pii_backend, backend);
+            }
+        }
+    }
+
+    #[test]
+    fn input_capture_defaults_follow_build_and_preserve_explicit_choices() {
+        let disabled = !cfg!(feature = "enterprise-build");
+        let defaults = RecordingSettings::default();
+        let missing: RecordingSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        for settings in [defaults, missing] {
+            assert_eq!(settings.disable_clipboard_capture, disabled);
+            assert_eq!(settings.disable_keyboard_capture, disabled);
+        }
+        for explicit in [true, false] {
+            let settings: RecordingSettings = serde_json::from_value(serde_json::json!({
+                "disableClipboardCapture": explicit,
+                "disableKeyboardCapture": explicit,
+            }))
+            .unwrap();
+            assert_eq!(settings.disable_clipboard_capture, explicit);
+            assert_eq!(settings.disable_keyboard_capture, explicit);
+        }
+    }
+
     #[test]
     fn screenshot_capture_controls_timeline_cache() {
         for (timeline, screenshots, vision, expected) in [
@@ -1208,6 +1350,13 @@ mod tests {
     }
 
     #[test]
+    fn native_macos_aec_selection_preserves_native_echo_cancellation() {
+        let settings: RecordingSettings =
+            serde_json::from_str(r#"{"aecMode":"macos","macosInputVpioEnabled":true}"#).unwrap();
+        assert_eq!(settings.effective_aec_flags(), (false, false, true));
+    }
+
+    #[test]
     fn explicit_screenpipe_aec_mode_enables_software_aec() {
         let settings: RecordingSettings = serde_json::from_str(
             r#"{
@@ -1235,6 +1384,22 @@ mod tests {
         .unwrap();
 
         assert_eq!(settings.effective_aec_flags(), (false, true, false));
+    }
+
+    #[test]
+    fn focused_window_screenshots_default_off_and_round_trip() {
+        let legacy: RecordingSettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.focused_window_screenshots);
+        for value in [true, false] {
+            let settings: RecordingSettings =
+                serde_json::from_value(serde_json::json!({"focusedWindowScreenshots": value}))
+                    .unwrap();
+            assert_eq!(settings.focused_window_screenshots, value);
+            assert_eq!(
+                serde_json::to_value(settings).unwrap()["focusedWindowScreenshots"],
+                value
+            );
+        }
     }
 
     #[test]
@@ -1534,5 +1699,76 @@ mod tests {
         let toml_str = toml::to_string_pretty(&settings).unwrap();
         let deserialized: RecordingSettings = toml::from_str(&toml_str).unwrap();
         assert_eq!(settings, deserialized);
+    }
+}
+
+#[cfg(test)]
+mod recording_detail_tests {
+    use super::*;
+
+    #[test]
+    fn older_settings_default_to_auto_and_all_modes_round_trip() {
+        let old: RecordingSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.recording_detail, RecordingDetail::Auto);
+        for (name, mode) in [
+            ("auto", RecordingDetail::Auto),
+            ("low_impact", RecordingDetail::LowImpact),
+            ("balanced", RecordingDetail::Balanced),
+            ("more_detail", RecordingDetail::MoreDetail),
+        ] {
+            let settings: RecordingSettings = serde_json::from_value(
+                serde_json::json!({"recordingDetail": name, "powerMode": "battery_saver"}),
+            )
+            .unwrap();
+            assert_eq!(settings.recording_detail, mode);
+            let value = serde_json::to_value(settings).unwrap();
+            assert_eq!(value["recordingDetail"], name);
+            assert_eq!(value["powerMode"], "battery_saver");
+        }
+        assert!(serde_json::from_value::<RecordingSettings>(
+            serde_json::json!({"recordingDetail": "unbounded"})
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod screenshot_frame_rate_tests {
+    use super::*;
+
+    #[test]
+    fn old_stores_use_the_sampling_default_and_hd_settings_round_trip_independently() {
+        let old: RecordingSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.screenshot_frame_rate, DEFAULT_SCREENSHOT_FRAME_RATE);
+        let configured: RecordingSettings = serde_json::from_value(serde_json::json!({
+            "screenshotFrameRate": 30, "hdRecordingIntervalMs": 100,
+        }))
+        .unwrap();
+        assert_eq!(configured.screenshot_frame_rate, 30);
+        assert_eq!(configured.hd_recording_interval_ms, 100);
+        let saved = serde_json::to_value(&configured).unwrap();
+        let restored: RecordingSettings = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.screenshot_frame_rate, 30);
+        assert_eq!(restored.hd_recording_interval_ms, 100);
+    }
+
+    #[test]
+    fn frame_rate_respects_native_timescale_representation() {
+        for fps in [1_u32, DEFAULT_SCREENSHOT_FRAME_RATE, i32::MAX as u32] {
+            let settings: RecordingSettings =
+                serde_json::from_value(serde_json::json!({"screenshotFrameRate": fps})).unwrap();
+            assert_eq!(settings.screenshot_frame_rate, fps);
+        }
+        for fps in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!(i32::MAX as u32 + 1),
+        ] {
+            assert!(serde_json::from_value::<RecordingSettings>(
+                serde_json::json!({"screenshotFrameRate": fps})
+            )
+            .is_err());
+        }
     }
 }

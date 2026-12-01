@@ -294,10 +294,28 @@ async fn collect_log_text_from_files(files: Vec<crate::log_files::LogFile>) -> S
 
 async fn probe_recording_endpoint(client: &Client, url: String) -> Value {
     match timeout(DIAGNOSTIC_PROBE_TIMEOUT, client.get(url).send()).await {
-        Ok(Ok(response)) => json!({
-            "ok": response.status().is_success(),
-            "status": response.status().as_u16(),
-        }),
+        Ok(Ok(response)) => {
+            let success = response.status().is_success();
+            let mut probe = json!({
+                "ok": success,
+                "status": response.status().as_u16(),
+            });
+            // A status code alone loses the originating discovery failure.
+            // Keep only error text, never successful device/health payloads;
+            // the enclosing feedback bundle still passes through redaction.
+            if !success {
+                if let Ok(Ok(body)) =
+                    timeout(DIAGNOSTIC_PROBE_TIMEOUT, response.json::<Value>()).await
+                {
+                    for key in ["error", "message"] {
+                        if let Some(text) = body.get(key).and_then(Value::as_str) {
+                            probe[key] = Value::String(text.chars().take(2048).collect());
+                        }
+                    }
+                }
+            }
+            probe
+        }
         Ok(Err(error)) => json!({ "ok": false, "error": error.to_string() }),
         Err(_) => json!({ "ok": false, "error": "timeout" }),
     }
@@ -314,7 +332,7 @@ async fn collect_migration_diagnostics(app: &AppHandle) -> String {
     collect_migration_diagnostics_from_root(root).await
 }
 
-async fn collect_migration_diagnostics_from_root(root: std::path::PathBuf) -> String {
+pub(crate) async fn collect_migration_diagnostics_from_root(root: std::path::PathBuf) -> String {
     match timeout(
         DIAGNOSTIC_PROBE_TIMEOUT,
         tokio::task::spawn_blocking(move || {
@@ -324,10 +342,47 @@ async fn collect_migration_diagnostics_from_root(root: std::path::PathBuf) -> St
                     json!({"error": format!("Could not read migration diagnostics: {error}")})
                 }
             };
+            // Read receipt metadata only: never open the recording database or
+            // include its contents, paths, privacy policy or settings.
+            let descriptor = screenpipe_db::storage::StorageDescriptor::read(&root);
+            let receipt = screenpipe_db::storage::migration_report(&root);
+            let pending = root.join("storage-migration.json").try_exists();
+            let completion = match (descriptor, receipt) {
+                (Ok(descriptor), Ok(receipt)) => json!({
+                    "active_storage": descriptor.as_ref().map(|d| json!({
+                        "database_id": d.database_id, "generation": d.generation, "mode": d.mode,
+                    })),
+                    "receipt": receipt.as_ref().map(|r| json!({
+                        "database_id": r.database_id, "generation": r.generation,
+                        "source_bytes": r.source_bytes, "index_bytes": r.index_bytes,
+                        "payload_bytes": r.payload_bytes,
+                    })),
+                    "receipt_matches_active_storage": descriptor.as_ref().zip(receipt.as_ref())
+                        .is_some_and(|(d, r)| d.database_id == r.database_id && d.generation == r.generation),
+                    "pending": pending.as_ref().ok().copied(),
+                    "pending_error": pending.err().map(|e| e.to_string()),
+                }),
+                (descriptor, receipt) => json!({
+                    "error": "Could not verify migration receipt and active storage",
+                    "descriptor_error": descriptor.err().map(|e| e.to_string()),
+                    "receipt_error": receipt.err().map(|e| e.to_string()),
+                }),
+            };
             // The retry block can predate attempt diagnostics. Include it even
             // if the snapshot directory is missing or unreadable.
             json!({
                 "attempts": attempts,
+                "completion": completion,
+                // Expose the observed native prerequisites, not a second copy
+                // of the automatic-migration arbitration or desired policy.
+                "automatic_migration_prerequisites": {
+                    "ui_hidden": crate::enterprise_policy::is_app_ui_hidden(),
+                    "recording_authorized": crate::enterprise_policy::recording_authorized(),
+                },
+                "sqlite_planner": match screenpipe_db::planner_stats::report(&root) {
+                    Ok(report) => json!(report),
+                    Err(_) => json!({"error": "Could not read SQLite planner maintenance diagnostics"}),
+                },
                 "retry_block": crate::storage_migration::saved_migration_error(&root),
             })
         }),
@@ -642,13 +697,17 @@ async fn run_feedback_upload(
     let screenshot = prepare_screenshot(request.screenshot_data_url.as_deref())?;
     let video = prepare_video(request)?;
     let logs = collect_log_text(app).await;
-    let (recording_diagnostics, migration_diagnostics) = tokio::join!(
+    let (recording_diagnostics, migration_diagnostics, process_diagnostics) = tokio::join!(
         collect_recording_diagnostics(app),
         collect_migration_diagnostics(app),
+        collect_process_diagnostics(),
     );
-    let raw_bundle = format!(
-        "{}{}\n\n=== Browser Console Logs ===\n{}\n\n=== Recording Diagnostics ===\n{}\n\n=== Storage Migration Diagnostics ===\n{}",
-        request.chat_history, logs, request.console_log, recording_diagnostics, migration_diagnostics
+    let raw_bundle = assemble_diagnostic_bundle(
+        request,
+        &logs,
+        &recording_diagnostics,
+        &migration_diagnostics,
+        &process_diagnostics,
     );
     let raw_bundle =
         append_localization_diagnostics(raw_bundle, &crate::localization::diagnostics());
@@ -670,6 +729,43 @@ async fn run_feedback_upload(
         video,
     )
     .await
+}
+
+fn assemble_diagnostic_bundle(
+    request: &FeedbackUploadRequest,
+    logs: &str,
+    recording_diagnostics: &str,
+    migration_diagnostics: &str,
+    process_diagnostics: &str,
+) -> String {
+    let bundle = format!(
+        "{}{}\n\n=== Browser Console Logs ===\n{}\n\n=== Recording Diagnostics ===\n{}\n\n=== Storage Migration Diagnostics ===\n{}",
+        request.chat_history, logs, request.console_log, recording_diagnostics, migration_diagnostics
+    );
+    #[cfg(target_os = "windows")]
+    return format!("{bundle}\n\n=== Windows Process Diagnostics ===\n{process_diagnostics}");
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = process_diagnostics;
+        bundle
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn collect_process_diagnostics() -> String {
+    match tokio::task::spawn_blocking(crate::windows_process_diagnostics::collect).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => json!({
+            "capturedAt": chrono::Utc::now().to_rfc3339(),
+            "status": "unavailable",
+            "probeErrors": [format!("snapshot task failed: {error}")],
+        }).to_string(),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn collect_process_diagnostics() -> String {
+    String::new()
 }
 
 pub(crate) fn append_localization_diagnostics(bundle: String, diagnostics: &str) -> String {
@@ -758,6 +854,275 @@ mod tests {
             video_path: None,
             video_ext: None,
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_process_snapshot_failure_reaches_upload_after_redaction() {
+        let mut request = request();
+        request.chat_history = "contact=popup-canary@example.com password=popup-secret".into();
+        let process_diagnostics =
+            crate::windows_process_diagnostics::collect_after_failed_process_probe();
+        let snapshot: serde_json::Value = serde_json::from_str(&process_diagnostics).unwrap();
+        assert_eq!(snapshot["status"], "partial");
+        assert_eq!(snapshot["screenpipeState"], "unavailable");
+        let native_cause = snapshot["probeErrors"][0].as_str().unwrap();
+        assert!(native_cause.contains("OpenProcess"));
+        assert!(native_cause.contains("HRESULT=0x"));
+        let raw = assemble_diagnostic_bundle(&request, "", "{}", "{}", &process_diagnostics);
+        let redacted = crate::feedback_redact::redact_diagnostics_locally(raw).await.unwrap();
+        assert!(redacted.contains("Windows Process Diagnostics"));
+        assert!(redacted.contains(native_cause));
+        assert!(!redacted.contains("popup-canary"));
+        assert!(!redacted.contains("popup-secret"));
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/api/logs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "signedUrl": format!("{}/upload/log", server.uri()), "path": "logs/report.log"
+            }}))).mount(&server).await;
+        Mock::given(method("PUT")).and(path("/upload/log"))
+            .and(body_bytes(redacted.as_bytes())).respond_with(ResponseTemplate::new(200))
+            .mount(&server).await;
+        Mock::given(method("POST")).and(path("/api/logs/confirm"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": 42}})))
+            .mount(&server).await;
+        upload_report(&Client::new(), &server.uri(), &request, redacted, None, None)
+            .await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let upload = requests.iter().find(|request| request.method == "PUT").unwrap();
+        let report = String::from_utf8_lossy(&upload.body);
+        assert!(report.contains(native_cause));
+        assert!(report.contains("partial"));
+        assert!(!report.contains("popup-canary"));
+        assert!(!report.contains("popup-secret"));
+    }
+
+    #[tokio::test]
+    async fn pi_transport_cause_reaches_support_after_rotation_and_redaction() {
+        let logs = tempfile::tempdir().unwrap();
+        // The transport eval exports actual Pi terminal events when this env is
+        // set; the default keeps this collector contract runnable on its own.
+        let mut failure = std::env::var("SCREENPIPE_TRANSPORT_REPORT_FIXTURE")
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .unwrap_or_else(|_| {
+                "[Pi] LLM error via message_end : Connection error. [transport_code=ECONNRESET]\n\
+                 [Pi] Auto-retry failed: Connection error. [transport_code=ECONNRESET]\n"
+                    .into()
+            });
+        failure.push_str(
+            "pipe 'daily-summary' error: The system cannot find the file specified. (os error 2)\n",
+        );
+        failure.push_str(
+            &std::env::var("SCREENPIPE_INCOMPLETE_REPORT_FIXTURE")
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .unwrap_or_else(|_| {
+                    "[answer-recovery] action=continue stop_reason=stop outcome=pending\n\
+                     [answer-recovery] action=stop stop_reason=stop outcome=incomplete cause=no_new_evidence recovery=retry\n\
+                     [Pi] Incomplete response {\"stopReason\":\"aborted\",\"errorMessage\":\"The operation was aborted.\",\"outcome\":\"incomplete\",\"recovery\":\"retry\"}\n"
+                        .into()
+                }),
+        );
+        let current = logs.path().join("screenpipe-app.2026-10-01.log");
+        std::fs::write(&current, failure).unwrap();
+        std::fs::rename(&current, logs.path().join("screenpipe-app.2026-10-01.1.log"))
+            .unwrap();
+        std::fs::write(&current, "contact=private-person@example.com\npassword=hunter2\n")
+            .unwrap();
+        let files = crate::log_files::collect_log_files(&[logs.path().to_path_buf()]).await;
+        let raw = collect_log_text_from_files(files).await;
+        let redacted = crate::feedback_redact::redact_diagnostics_locally(raw)
+            .await
+            .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/logs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "signedUrl": format!("{}/upload/log", server.uri()), "path": "logs/report.log"
+            }})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload/log"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/logs/confirm"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": 42}})))
+            .mount(&server)
+            .await;
+        upload_report(&Client::new(), &server.uri(), &request(), redacted, None, None)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let upload = requests.iter().find(|r| r.method == "PUT").unwrap();
+        let report = String::from_utf8_lossy(&upload.body);
+        assert!(report.contains("LLM error via message_end : Connection error. [transport_code=ECONNRESET]"));
+        assert!(report.contains("Auto-retry failed: Connection error. [transport_code=ECONNRESET]"));
+        assert!(report.contains("[answer-recovery] action=continue stop_reason=stop outcome=pending"));
+        assert!(report.contains("outcome=incomplete cause=no_new_evidence recovery=retry"));
+        assert!(report.contains("[Pi] Incomplete response"));
+        assert!(report.contains("\"stopReason\":\"aborted\""));
+        assert!(report.contains("The operation was aborted."));
+        assert!(report.contains("\"outcome\":\"incomplete\""));
+        assert!(report.contains("\"recovery\":\"retry\""));
+        assert!(report.contains(
+            "pipe 'daily-summary' error: The system cannot find the file specified. (os error 2)"
+        ));
+        assert!(!report.contains("private-person"));
+        assert!(!report.contains("hunter2"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn starter_skill_failure_reaches_support_after_rotation_and_redaction() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let skills = root.path().canonicalize().unwrap().join("skills");
+        std::fs::create_dir(&skills).unwrap();
+        let (name, body) = screenpipe_core::starter_skills::STARTER_SKILLS[0];
+        symlink(root.path().join("missing"), skills.join(name)).unwrap();
+        let cause = screenpipe_core::starter_skills::install_one(&skills, name, body)
+            .unwrap_err()
+            .to_string();
+        let logs = tempfile::tempdir().unwrap();
+        std::fs::write(logs.path().join("screenpipe-app.2026-10-12.log"),
+            format!("WARN AI tool background setup could not connect one tool failure=Claude Code: {cause} password=hunter2\n")).unwrap();
+        std::fs::write(logs.path().join("screenpipe-app.2026-10-13.log"),
+            "INFO capture session schedule initialized schedule_enabled=false schedule_rules=0 schedule_paused=false\n").unwrap();
+        let files = crate::log_files::collect_log_files(&[logs.path().to_path_buf()]).await;
+        let raw = collect_log_text_from_files(files).await;
+        let redacted = crate::feedback_redact::redact_diagnostics_locally(raw)
+            .await
+            .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/logs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "signedUrl": format!("{}/upload/log", server.uri()), "path": "logs/report.log"
+            }})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload/log"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/logs/confirm"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": 42}})))
+            .mount(&server)
+            .await;
+        upload_report(
+            &Client::new(),
+            &server.uri(),
+            &request(),
+            redacted,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let upload = requests.iter().find(|r| r.method == "PUT").unwrap();
+        let report = String::from_utf8_lossy(&upload.body);
+        for expected in [
+            "Claude Code",
+            "screenpipe-recall/SKILL.md",
+            "os error 2",
+            "repair the link and retry",
+            "existing files were preserved",
+            "schedule_enabled=false",
+            "schedule_paused=false",
+        ] {
+            assert!(report.contains(expected), "missing {expected}: {report}");
+        }
+        assert!(!report.contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn monitor_discovery_failure_reaches_support_after_collection_and_redaction() {
+        let server = MockServer::start().await;
+        let cause = screenpipe_screen::monitor::MonitorListError::Other(
+            "ScreenCaptureKit monitor enumeration timed out; email=private@example.com".into(),
+        );
+        Mock::given(method("GET"))
+            .and(path("/vision/device/status"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+                "error": "monitor_discovery_unavailable",
+                "message": cause.to_string(),
+                "unrelated": "private device payload",
+            })))
+            .mount(&server)
+            .await;
+        let probe = probe_recording_endpoint(
+            &Client::new(),
+            format!("{}/vision/device/status", server.uri()),
+        )
+        .await;
+        assert_eq!(probe["status"], 503);
+        assert_eq!(probe["ok"], false);
+        assert!(probe.get("unrelated").is_none());
+        // The snapshot is collected at support-submission time, so it remains
+        // available even when the original discovery log has rotated away.
+        let raw = format!(
+            "[no log files found]\n=== Recording Diagnostics ===\n{}",
+            json!({"probes": {"visionDeviceStatus": probe}})
+        );
+        let redacted = crate::feedback_redact::redact_pii_for_feedback(raw, "{}".into())
+            .await
+            .unwrap();
+        assert!(redacted.contains("monitor_discovery_unavailable"));
+        assert!(redacted.contains("ScreenCaptureKit monitor enumeration timed out"));
+        assert!(!redacted.contains("private@example.com"));
+        assert!(!redacted.contains("private device payload"));
+
+        Mock::given(method("POST"))
+            .and(path("/api/logs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "signedUrl": format!("{}/upload/log", server.uri()), "path": "logs/report.log"
+            }})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload/log"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/logs/confirm"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": 42}})))
+            .mount(&server)
+            .await;
+        upload_report(
+            &Client::new(),
+            &server.uri(),
+            &request(),
+            redacted.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let upload = requests.iter().find(|r| r.method == "PUT").unwrap();
+        assert_eq!(upload.body, redacted.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn recording_probe_does_not_collect_successful_device_payloads() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "message": "private device payload",
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            probe_recording_endpoint(&Client::new(), server.uri()).await,
+            json!({"ok": true, "status": 200})
+        );
     }
 
     #[tokio::test]
@@ -1201,6 +1566,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn planner_maintenance_failure_survives_restart_and_reaches_redacted_support() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("db.sqlite");
+        let db = screenpipe_db::DatabaseManager::new(
+            path.to_str().unwrap(),
+            screenpipe_config::DbConfig { write_pool_max: 1, ..Default::default() },
+        )
+        .await
+        .unwrap();
+        db.execute_raw_sql_write("INSERT INTO frames(timestamp,full_text) VALUES('2026-10-08','private history password=hunter2')").await.unwrap();
+        db.execute_raw_sql_write("PRAGMA query_only=ON").await.unwrap();
+        // A genuine SQLite failure, not a fabricated diagnostic record.
+        let attempt = db.maintain_planner_statistics().await;
+        assert_eq!(attempt.sqlite_code.as_deref(), Some("8"));
+        db.execute_raw_sql_write("PRAGMA query_only=OFF").await.unwrap();
+        db.close().await;
+        // The originating engine and its rolling logs are gone. Collect and
+        // redact the persisted attempt, then inspect the mock support upload.
+        assert_migration_report_uploaded(
+            root.path(),
+            &[
+                "sqlite_planner", "duration_ms", "last_failure", "deferred",
+                "attempt to write a readonly database", "sqlite_code",
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compact_preflight_failure_reaches_support_after_restart_and_rotation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut options = screenpipe_db::storage::MigrationOptions::default();
+        options.budget.disk_reserve_bytes = 0;
+        let db =
+            screenpipe_db::DatabaseManager::new_hybrid(root.path(), Default::default(), options)
+                .await
+                .unwrap();
+        let mut descriptor = screenpipe_db::storage::StorageDescriptor::read(root.path())
+            .unwrap()
+            .unwrap();
+        descriptor.budget.disk_reserve_bytes = u64::MAX;
+        db.execute_raw_sql_write(&format!(
+            "UPDATE storage_metadata SET descriptor='{}'",
+            serde_json::to_string(&descriptor).unwrap().replace('\'', "''"),
+        )).await.unwrap();
+        std::fs::write(
+            root.path().join("storage.json"),
+            serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+        db.close().await;
+        // Run the real preflight and persist its outcome before collecting it.
+        let error = screenpipe_db::storage::diagnostics::observe(
+            root.path(),
+            "compact",
+            |_, _| {},
+            async {
+                let result = screenpipe_db::storage::compact(root.path(), Default::default()).await;
+                // Desktop keeps one attempt through failed compaction and reopen.
+                // Recovery must not overwrite the originating preflight failure.
+                screenpipe_db::storage::diagnostics::stage("restoring_recording_after_compact");
+                screenpipe_db::storage::recover_interrupted_compaction(
+                    root.path(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+                let reopened = screenpipe_db::DatabaseManager::new(
+                    root.path().join("db.sqlite").to_str().unwrap(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+                reopened
+                    .insert_audio_chunk("recording-after-refused-compaction.wav", None)
+                    .await
+                    .unwrap();
+                reopened.close().await;
+                result
+            },
+        )
+        .await
+        .unwrap_err();
+        wait_for_migration_failure(root.path()).await;
+        assert!(error
+            .to_string()
+            .contains("insufficient compact disk reserve"));
+        assert!(!root.path().join("storage-maintenance.json").exists());
+        // Subsequent recovery attempts must not displace the compaction cause.
+        for kind in ["recovery1", "recovery2", "recovery3", "recovery4"] {
+            screenpipe_db::storage::diagnostics::observe(root.path(), kind, |_, _| {}, async {
+                Ok::<_, String>(())
+            })
+            .await
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if screenpipe_db::storage::diagnostics::recent(root.path())
+                        .unwrap()
+                        .iter()
+                        .any(|snapshot| snapshot.kind == kind && snapshot.status == "completed")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_migration_report_uploaded(
+            root.path(),
+            &[
+                "compact",
+                "failed",
+                "compact_copy_preflight",
+                "insufficient compact disk reserve",
+                "available_bytes",
+                "required_bytes",
+                "reserve_bytes",
+                "source retained",
+                "retry compact",
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn migration_retry_block_reaches_support_without_attempt_snapshots() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1309,6 +1802,7 @@ mod tests {
                 "target=99.0.0",
                 "relaunch_observed",
                 "running=1.0.0",
+                "home_visible=Some(false)",
                 "outcome=Failed",
             ] {
                 assert!(bundle.contains(expected), "missing {expected}: {bundle}");

@@ -2,11 +2,26 @@
 // https://screenpipe.com
 
 import React from "react";
+import posthog from "posthog-js";
 import { act, fireEvent, render, screen, within, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { RecordingStatus } from "@/components/recording-status";
 import { SidebarFooter } from "@/components/sidebar-footer";
-import { IntegratedWorkflows, workflowAgentTask } from "./integrated-workflows";
+import { DeviceWorkflows as IntegratedWorkflows, workflowAgentTask } from "./integrated-workflows";
+
+// DeviceWorkflows is normally mounted beneath the app shell's settings and policy providers.
+vi.mock("@/lib/hooks/use-settings", () => ({
+  useSettings: () => ({ settings: { aiPresets: [], user: {} }, updateSettings: vi.fn() }),
+}));
+vi.mock("@/lib/hooks/use-model-upsell-gating", () => ({
+  useModelUpsellGating: () => false,
+}));
+vi.mock("@/lib/hooks/use-managed-policy", () => ({
+  useManagedPolicy: () => ({ isManagedDeployment: false, policy: {} }),
+}));
+vi.mock("@/lib/hooks/use-pi-models", () => ({
+  usePiModels: () => ({ piModels: [], isLoading: false, upgradeEligible: false }),
+}));
 
 vi.mock("@/lib/workflows/desktop-platform", async () => {
   const { createFixtureWorkflowsPlatform, fixtureWorkflowAnalysis } = await import("@screenpipe/workflows-ui/fixture");
@@ -15,7 +30,11 @@ vi.mock("@/lib/workflows/desktop-platform", async () => {
     // jsdom cannot rasterize the browser fixture's SVG screenshots.
     loadCapturedWork: async () => {
       const catalog = structuredClone(fixtureWorkflowAnalysis);
-      catalog.analysis.workflows.forEach((workflow, index) => { workflow.id = `wf-fixture-${index}`; });
+      catalog.analysis.workflows.forEach((workflow, index) => {
+        workflow.id = `wf-fixture-${index}`;
+        // The persisted catalog represents unanswered corrections as null.
+        workflow.userCorrection = null;
+      });
       return catalog;
     },
   } };
@@ -36,7 +55,7 @@ it("renders the native recording dot and opens device controls in Workflows", as
   fireEvent.click(await screen.findByRole("button", { name: "Recording" }));
   expect(await screen.findByTestId("recording-status-popover")).toBeVisible();
   expect(screen.getByText("Display 1")).toBeVisible();
-  expect(screen.getByRole("button", { name: "pause all recording" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Pause all recording" })).toBeVisible();
   expect(screen.queryByText("Starting")).not.toBeInTheDocument();
 });
 
@@ -67,20 +86,49 @@ it("opens the team invite popover and web management from the Workflows footer",
   expect(manageTeam).toHaveBeenCalledOnce();
 });
 
-it("opens the existing sharing review from the selected workflow in the main app", async () => {
+it("opens the existing sharing review from the selected workflow in the main app", async ({ onTestFinished }) => {
+  const original = Object.getOwnPropertyDescriptors(HTMLDialogElement.prototype);
+  onTestFinished(() => {
+    for (const method of ["showModal", "close"] as const) {
+      if (original[method]) Object.defineProperty(HTMLDialogElement.prototype, method, original[method]);
+      else Reflect.deleteProperty(HTMLDialogElement.prototype, method);
+    }
+  });
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () { this.open = false; };
   window.history.replaceState(null, "", "/home?mode=workflows");
   render(<IntegratedWorkflows active onModeChange={vi.fn()} recordingStatus={null} />);
   // Wait for saved data instead of interacting with a transient empty screen.
   const card = (await screen.findByRole("heading", { name: "Research synthesis" })).closest("article")!;
-  fireEvent.click(within(card).getByRole("button", { name: "Open map" }));
+  fireEvent.click(within(card).getByRole("button"));
   expect(screen.queryByRole("dialog", { name: "Sharing review" })).not.toBeInTheDocument();
-  const agents = screen.getByRole("group", { name: "Run Research synthesis in another agent" });
-  expect(agents.parentElement).toContainElement(screen.getByRole("button", { name: "Create SOP" }));
-  fireEvent.focus(within(agents).getByRole("button", { name: "Choose an AI agent" }));
-  for (const name of ["Claude", "Cursor", "Codex"]) {
-    expect(within(agents).getByRole("button", { name: `Run in ${name}` })).toBeVisible();
+  for (const name of ["More workflow actions", "Review workflow", "Export workflow", "Open in agent", "Create SOP"]) {
+    expect(screen.queryByRole("button", { name, exact: true })).toBeNull();
   }
-  fireEvent.click(screen.getByRole("button", { name: "Share with team" }));
+  const views = within(screen.getByRole("group", { name: "Workflow view" }));
+  expect(views.getAllByRole("button")).toHaveLength(2);
+  expect(screen.queryByRole("button", { name: "Variables", exact: true })).toBeNull();
+  fireEvent.click(views.getByRole("button", { name: "Steps" }));
+  expect(views.getByRole("button", { name: "Steps" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(views.getByRole("button", { name: "Walkthrough" }));
+  fireEvent.click(screen.getByRole("button", { name: "Details", exact: true }));
+  const details = screen.getByRole("dialog", { name: "Workflow details" });
+  expect(within(details).getByRole("button", { name: "Add input" })).toBeVisible();
+  expect(within(details).getByLabelText("Review status")).toHaveValue("needs-review");
+  expect(within(details).getByRole("button", { name: "Undo last edit" })).toBeDisabled();
+  fireEvent.click(within(details).getByRole("button", { name: "Close workflow details" }));
+  fireEvent.click(screen.getByRole("button", { name: "Share workflow" }));
+  const sharing = within(screen.getByRole("dialog", { name: "Share workflow" }));
+  for (const name of ["Create SOP", "Create skill", "Copy Markdown", "Download Markdown", "Print or save PDF", "Open in agent"]) {
+    expect(sharing.getByRole("button", { name })).toBeVisible();
+  }
+  fireEvent.keyDown(sharing.getByRole("button", { name: "Open in agent" }), { key: "ArrowDown" });
+  for (const name of ["Codex", "Claude", "Cursor", "Screenpipe"]) {
+    expect(await sharing.findByRole("menuitem", { name })).toBeVisible();
+  }
+  fireEvent.keyDown(sharing.getByRole("menu"), { key: "Escape" });
+  fireEvent.click(sharing.getByRole("button", { name: "Send snapshot" }));
+  expect(screen.queryByRole("dialog", { name: "Share workflow" })).toBeNull();
   expect(screen.getByRole("dialog", { name: "Sharing review" })).toHaveTextContent("Research synthesis");
   expect(screen.getByRole("dialog", { name: "Sharing review" })).toHaveTextContent("workflow");
   fireEvent.click(screen.getByRole("button", { name: "Connect Slack" }));
@@ -112,25 +160,20 @@ it("hands off workflow identity without embedding captured content", async () =>
 });
 
 
-it("opens quiet header filters and restores the catalog after clearing them", async () => {
+it("keeps catalog search and refresh alongside local document filters", async () => {
   window.history.replaceState(null, "", "/home?mode=workflows");
   render(<IntegratedWorkflows active onModeChange={vi.fn()} recordingStatus={null} />);
-  const filters = await screen.findByRole("button", { name: "Filters", exact: true });
-  expect(filters).toHaveAttribute("title", "Filters");
-  expect(screen.queryByRole("combobox", { name:"Workflow activity period" })).not.toBeInTheDocument();
+  await screen.findByRole("heading", { name: "Research synthesis" });
+  expect(screen.getByRole("button", { name: "Filter workflows" })).toBeVisible();
+  expect(screen.getByRole("group", { name: "Workflow collection view" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Update now" })).toHaveAttribute("title", "Update now");
-  fireEvent.click(filters);
-  const panel = screen.getByRole("region", { name: "Workflow filters" });
-  expect(filters).toHaveAttribute("aria-controls", panel.id);
-  fireEvent.change(within(panel).getByLabelText("Evidence quality"), { target: { value: "strong" } });
-  expect(screen.getByRole("button", { name: "Filters (1)" })).toHaveAttribute("aria-expanded", "true");
+  const search = screen.getByPlaceholderText("Search workflows…");
+  fireEvent.change(search, { target: { value: "no-such-workflow-xyz" } });
+  expect(screen.getByText("No workflows match these filters")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-  expect(within(panel).getByLabelText("Evidence quality")).toHaveValue("all");
-  expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
-  fireEvent.click(filters);
-  expect(screen.queryByRole("region", { name: "Workflow filters" })).not.toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "Research synthesis" })).toBeVisible();
+  expect(search).toHaveValue("");
 });
-
 
 
 it("waits for the catalog then opens the exact workflow once across delivery retries", async () => {
@@ -142,7 +185,7 @@ it("waits for the catalog then opens the exact workflow once across delivery ret
   rememberWorkflowReview(request);
   window.history.replaceState(null, "", "/home?mode=workflows");
   render(<IntegratedWorkflows active onModeChange={vi.fn()} recordingStatus={null} />);
-  expect(await screen.findByRole("button", { name: "Create SOP" })).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Share workflow" })).toBeVisible();
   expect(screen.getByRole("textbox", { name: "Workflow title" })).toHaveValue("Research synthesis");
   act(() => rememberWorkflowReview(request));
   await waitFor(() => expect(vi.mocked(posthog.capture).mock.calls.filter(c => c[0] === "workflow_notification_opened")).toHaveLength(1));
@@ -158,6 +201,15 @@ it("recovers a removed workflow into the catalog without claiming it opened", as
   window.history.replaceState(null, "", "/home?mode=workflows");
   render(<IntegratedWorkflows active onModeChange={vi.fn()} recordingStatus={null} />);
   expect(await screen.findByText("This workflow is no longer available. Your other workflows are shown below.")).toBeVisible();
-  expect(screen.getByRole("heading", { name: "Your workflows" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Workflows", level: 1 })).toBeVisible();
   expect(posthog.capture).toHaveBeenCalledWith("workflow_notification_open_failed", expect.objectContaining({ reason: "workflow_unavailable" }));
+});
+
+ it("wires visible device Workflows visits to explicit telemetry", async () => {
+  vi.mocked(posthog.capture).mockClear();
+  const app = render(<IntegratedWorkflows active={false} onModeChange={vi.fn()} recordingStatus={null} />);
+  expect(posthog.capture).not.toHaveBeenCalledWith("workflow_opened", expect.anything());
+  app.rerender(<IntegratedWorkflows active onModeChange={vi.fn()} recordingStatus={null} />);
+  await screen.findByRole("heading", { name: "Research synthesis" });
+  expect(posthog.capture).toHaveBeenCalledWith("workflow_opened", expect.objectContaining({ surface: "desktop_workflows", workflow_source: "device" }));
 });

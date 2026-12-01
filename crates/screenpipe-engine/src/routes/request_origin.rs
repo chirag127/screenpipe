@@ -26,6 +26,7 @@ enum RequestSource {
     Api,
 }
 
+#[allow(dead_code)]
 impl ExplicitApiClient {
     pub(crate) fn is_direct_api(&self) -> bool {
         self.source == RequestSource::Api

@@ -32,6 +32,64 @@ function fixture() {
   return { root, env, write, stub, run, calls: () => readFileSync(env.CALLS, "utf8") };
 }
 
+for (const edition of ["consumer", "enterprise"]) {
+  for (const failure of ["none", "repack", "sign"]) {
+    test(`${edition}: Linux repack repairs private extraction modes and propagates ${failure} failure`, () => {
+      const f = fixture();
+      const config = Bun.YAML.parse(readFileSync(join(scripts, "../workflows/release-app.yml"), "utf8")) as any;
+      const job = config.jobs[edition === "consumer" ? "publish-tauri" : "release-enterprise-linux"];
+      const step = job.steps.find((item: any) => item.name === (edition === "consumer" ? "Build (Linux)" : "Build (enterprise, Linux x64)"));
+      expect(step.run.startsWith("set -euo pipefail\n")).toBe(true);
+      const block = step.run.slice(step.run.indexOf("for APPIMAGE in "))
+        .replaceAll("${{ matrix.target }}", "x86_64-unknown-linux-gnu")
+        .replaceAll("/tmp/appimagetool", join(f.root, "bin/appimagetool"));
+      const image = f.write("src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/screenpipe.AppImage", header + `
+mkdir -p squashfs-root/usr/bin squashfs-root/usr/lib
+printf payload > squashfs-root/usr/lib/resource
+printf old-glib > squashfs-root/usr/lib/libglib-2.0.so.0
+printf launcher > squashfs-root/AppRun
+chmod 0700 squashfs-root squashfs-root/usr squashfs-root/usr/bin squashfs-root/usr/lib squashfs-root/AppRun
+chmod 0600 squashfs-root/usr/lib/resource
+`);
+      f.write("src-tauri/bun-x86_64-unknown-linux-gnu", "pristine bun");
+      const bundle = f.write(".github/scripts/linux/bundle-appimage-runtime-deps.sh", header + 'echo bundle >> "$CALLS"\n');
+      chmodSync(bundle, 0o755);
+      f.stub("appimagetool", `
+echo repack >> "$CALLS"
+python3 -c 'import pathlib,stat; root=pathlib.Path("squashfs-root"); assert all(p.stat().st_mode & 0o555 == 0o555 for p in [root,*[p for p in root.rglob("*") if p.is_dir()]]); assert (root/"AppRun").stat().st_mode & 0o555 == 0o555; assert (root/"usr/lib/resource").stat().st_mode & 0o111 == 0; assert (root/"usr/lib/resource").read_text() == "payload"; assert (root/"usr/bin/bun").read_text() == "pristine bun"; assert not (root/"usr/lib/libglib-2.0.so.0").exists()'
+${failure === "repack" ? "exit 42" : 'printf repacked > "$2"'}
+`);
+      f.stub("bunx", `echo sign >> "$CALLS"\n${failure === "sign" ? "exit 43" : 'printf signature > "$4.sig"'}\n`);
+      const result = spawnSync("bash", ["-euo", "pipefail", "-c", block], {
+        cwd: f.root, env: { ...f.env, GITHUB_WORKSPACE: f.root }, encoding: "utf8",
+      });
+      expect(result.status, result.stderr).toBe(failure === "repack" ? 42 : failure === "sign" ? 43 : 0);
+      expect(f.calls().trim().split("\n")).toEqual(failure === "repack" ? ["bundle", "repack"] : ["bundle", "repack", "sign"]);
+      expect(existsSync(`${image}.sig`)).toBe(failure === "none");
+      if (failure !== "repack") expect(readFileSync(image, "utf8")).toBe("repacked");
+    });
+  }
+}
+
+test("artifact upload failures retain the filename, server cause and exit code without credentials", () => {
+  const f = fixture();
+  f.stub("curl", `
+if [[ "$*" == *DELETE* ]]; then printf '{}'; exit 0; fi
+printf '{"error":"invalid artifact filename"}'
+exit 22
+`);
+  const client = readFileSync(join(scripts, "upload-release-artifacts.sh"), "utf8")
+    .replaceAll("/opt/homebrew/opt/curl/bin/curl", join(f.root, "absent-curl"));
+  const artifact = f.write("screenpipe-attribution-windows.json", "{}");
+  const result = spawnSync("bash", ["-c", client, "upload", "consumer", "2.7.137", "x86_64-pc-windows-msvc", artifact], {
+    env: { ...f.env, RELEASE_UPLOAD_URL: "https://upload.example", RELEASE_UPLOAD_TOKEN: "private-fixture-token" }, encoding: "utf8",
+  });
+  expect(result.status).toBe(22);
+  expect(result.stdout).toContain("2.7.137/x86_64-pc-windows-msvc/screenpipe-attribution-windows.json");
+  expect(result.stderr).toContain('{"error":"invalid artifact filename"}');
+  expect(result.stdout + result.stderr).not.toContain("private-fixture-token");
+});
+
 test("Mac health recovery measures CPU time and never signals a replaced PID or unrelated service", () => {
   const result = spawnSync("python3", ["-c", `
 import importlib.util, signal, sys
@@ -103,11 +161,12 @@ test("MLX retains a successfully built matching cache and invalidates changed to
 test("release workflows retain the router gate and use helpers from the workflow revision", () => {
   const read = (name: string): any => Bun.YAML.parse(readFileSync(join(scripts, "../workflows", name), "utf8"));
   const app = read("release-app.yml");
-  const enterprise = read("release-enterprise.yml");
-  for (const job of [app.jobs["publish-tauri"], enterprise.jobs["release-enterprise-macos"]]) {
+  for (const job of [app.jobs["publish-tauri"], app.jobs["release-enterprise-macos"]]) {
     const checkout = job.steps.find((s: any) => s.name === "Checkout macOS release helpers");
     expect(checkout.with.ref).toBe("${{ github.workflow_sha }}");
     expect(checkout.with["sparse-checkout"]).toContain(".github/scripts");
+    expect(checkout.with["sparse-checkout"]).toContain("apps/screenpipe-app-tauri/scripts");
+    expect(job.steps.some((s: any) => s.run?.includes('.release-workflow/apps/screenpipe-app-tauri/scripts/macos_bundle_sidecars.js "$TARGET" "$GITHUB_WORKSPACE/apps/screenpipe-app-tauri"'))).toBe(true);
     expect(job.steps.some((s: any) => s.run?.includes(".release-workflow/.github/scripts/finalize-macos-updater.sh"))).toBe(true);
   }
   const steps = app.jobs["publish-tauri"].steps;
@@ -164,4 +223,35 @@ test("updater signing failure fails the gate", () => {
 });
 test("an invalid extracted bundle fails the gate even when the original app validated", () => {
   const f = notarization("valid"); expect(f.run({ REJECT_EXTRACTED: "1" }).status).not.toBe(0);
+});
+
+test("consumer and enterprise DMGs open the regular app without a separate launcher", () => {
+  const source = readFileSync(join(scripts, "../workflows/release-app.yml"), "utf8");
+  const workflow = Bun.YAML.parse(source) as any;
+  for (const name of ["publish-tauri", "release-enterprise-macos"]) {
+    const dmg = workflow.jobs[name].steps.find((step: any) => step.name?.startsWith("Create headless DMG"));
+    expect(dmg.if ?? "").not.toContain("self-hosted");
+    expect(dmg.run).toContain('create-headless-dmg.sh "$APP_PATH" "$DMG_PATH"');
+  }
+  expect(source).not.toContain("build-macos-update-recovery");
+  expect(source).not.toContain("RECOVERY_ARGS");
+});
+
+// Use real tar/xattr with the fixture signing services to match the updater's
+// filesystem semantics, rather than BSD tar silently restoring code metadata.
+test.skipIf(process.platform !== "darwin")("updater archive does not depend on detached signature metadata", () => {
+  const f = notarization("valid");
+  const resources = join(f.app, "Contents/Resources"); mkdirSync(resources, { recursive: true });
+  const shader = join(resources, "mlx.metallib"); writeFileSync(shader, "shader bytes");
+  expect(spawnSync("xattr", ["-w", "com.apple.cs.CodeDirectory", "fixture metadata", shader]).status).toBe(0);
+  expect(f.run().status).toBe(0);
+  const archive = `${f.app}.tar.gz`;
+  const entries = spawnSync("tar", ["-tzf", archive], { encoding: "utf8" });
+  expect(entries.status).toBe(0);
+  expect(entries.stdout).not.toContain("._");
+  const extracted = join(f.root, "extract"); mkdirSync(extracted);
+  expect(spawnSync("tar", ["-xzf", archive, "-C", extracted]).status).toBe(0);
+  const restored = join(extracted, "screenpipe enterprise.app/Contents/Resources/mlx.metallib");
+  expect(readFileSync(restored, "utf8")).toBe("shader bytes");
+  expect(spawnSync("xattr", ["-p", "com.apple.cs.CodeDirectory", restored]).status).not.toBe(0);
 });

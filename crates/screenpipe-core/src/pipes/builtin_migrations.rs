@@ -170,6 +170,8 @@ const LEGACY_MEETING_RENDER: &str = r#"step 2 — render the transcript and scre
 
 summarize what happened: key topics, decisions, action items. fold in anything the screen shows that the transcript does not — shared slides, docs, code, demos — and use the on-screen name tags video-call apps render on each tile to fill in attendees who never spoke."#;
 
+const LEGACY_V38_MEETING_MEDIA: &str = r#"step 2c — skip this step by default; it costs several round trips. only when the transcript and preferred screen data leave a *specific* visual question unanswered, use the cloud media (video/audio) model for that question — diagrams, charts, whiteboards, slide figures, UI demos, or screen-shared video. choose up to 4 representative `frame_id` values already returned by parsed data, or by the OCR fallback when both preferred sources were unavailable, fetch those still images with `GET /frames/<frame_id>`, and send them as `image_url[]` to `POST /v1/chat/completions` with `"model": "gemma4-e4b"`. NEVER call `POST /export` or run ffmpeg for a routine meeting summary; a full media export requires an explicit user request. if there is no returned `frame_id`, or the cloud-media block is absent or returns `503 cloud_token_missing`, skip visual analysis and summarize from the transcript plus the screen data already fetched."#;
+
 const LEGACY_MEETING_MEDIA: &str = r#"step 2c — skip this step by default; it costs several round trips. only when the transcript and screen text leave a *specific* visual question unanswered, use the cloud media (video/audio) model for that question — diagrams, charts, whiteboards, slide figures, UI demos, or screen-shared video. choose up to 4 representative `frame_id` values already returned by the bounded OCR search, fetch those still images with `GET /frames/<frame_id>`, and send them as `image_url[]` to `POST /v1/chat/completions` with `"model": "gemma4-e4b"`. NEVER call `POST /export` or run ffmpeg for a routine meeting summary; a full media export requires an explicit user request. if the cloud-media block is absent or returns `503 cloud_token_missing`, skip visual analysis and summarize from transcript + OCR."#;
 
 const LEGACY_MEETING_NAMING: &str = r#"step 2d — name the speakers from the screen (do this every run, don't ask first): video-call apps render each participant's name on their tile, and that text is already in the `content_type=ocr` rows you fetched in step 1. for every speaker still unnamed or generic ("speaker 1", "unknown", "") in the transcript, line up when they were talking with the on-screen name tag showing at that moment and rename them:
@@ -284,6 +286,8 @@ replace `<EXISTING_NOTE>` with the meeting's current `note` field (empty string 
 
 const LEGACY_MEETING_AUDIO_FETCH: &str = r###"  curl -s -G -H "$A" --data-urlencode "start_time=$S" --data-urlencode "end_time=$E" \
     -d content_type=audio -d limit=500 "http://localhost:3030/search" -o /tmp/audio.json &"###;
+
+const LEGACY_MEETING_TITLE_SAVE_RULE: &str = r###"`-f` matters: if this call fails, say so in your closing message instead of reporting success. for the title: if the current title is missing, generic ("untitled", "meeting", just the app name) or doesn't capture what actually happened, pass a 5-8 word plain-english title (no quotes, no "meeting about…" prefix) — otherwise pass the empty string so a user-set title is left alone. if there's nothing useful to summarize (empty transcript, irrelevant audio), say so out loud and skip the save — don't write a placeholder."###;
 
 /// Swaps for `meeting-summary`, oldest defect first.
 fn meeting_summary_swaps() -> Vec<FragmentSwap> {
@@ -527,6 +531,14 @@ fn meeting_summary_swaps() -> Vec<FragmentSwap> {
         }
     }
 
+    if let Some(new) = meeting_summary_media_step() {
+        swaps.push(FragmentSwap {
+            why: "retire the separate Gemma media endpoint without sending screenshots to another provider",
+            old: LEGACY_V38_MEETING_MEDIA,
+            new,
+        });
+    }
+
     // Apply narrow replacements after whole-section legacy migrations.
     if let Some(fetch) = section_between(
         bundled_prompt("meeting-summary").unwrap_or(""),
@@ -548,6 +560,18 @@ fn meeting_summary_swaps() -> Vec<FragmentSwap> {
         swaps.push(FragmentSwap {
             why: "do not reject readable meeting speech because screen evidence is unrelated",
             old: "summarize what happened: key topics, decisions, action items. use accessibility",
+            new: rule,
+        });
+    }
+
+    if let Some(rule) = section_between(
+        bundled_prompt("meeting-summary").unwrap_or(""),
+        "`-f` matters:",
+        "\n\nstep 4",
+    ) {
+        swaps.push(FragmentSwap {
+            why: "have the summary agent choose a useful title and verify its save",
+            old: LEGACY_MEETING_TITLE_SAVE_RULE,
             new: rule,
         });
     }
@@ -742,16 +766,18 @@ fn meeting_summary_evidence_steps() -> Option<&'static str> {
 fn migrate_staged_workflow_prompt(name: &str, original: &str) -> Option<String> {
     let shipped_hashes: &[&str] = match name {
         // v2.7.56: retain observed knowledge work while repairing unsupported outcomes.
-        "workflow-discover" => &["d4d8181286615282", "c68d5744f8a33504"],
+        "workflow-discover" => &["eff1a9452fd99dd9", "d4d8181286615282", "c68d5744f8a33504"],
         // Upgrade the shipped knowledge-work prompts too; otherwise existing
         // tasks never receive the observed-scope repair in a new app build.
         "workflow-deepen" => &[
+            "621e5a8c003ddcc2",
             "45c67de30edcc651",
             "b278bd6a8abcfc77",
             "996ff7f9a6026e05",
             "cf31ccaa932b7784",
         ],
         "workflow-review" => &[
+            "e37a7bd572729618",
             "6512c73c08db5ceb",
             "ac29fac407670584",
             "182e0b733f5c2bce",
@@ -760,6 +786,7 @@ fn migrate_staged_workflow_prompt(name: &str, original: &str) -> Option<String> 
             "09a0ab9de50d94ff",
         ],
         "workflow-maintain" => &[
+            "73bda92bb418e095",
             "6e11baeed08afb5e",
             "a769acb2f48eb6c3",
             "3fd301c337d95126",
@@ -793,12 +820,16 @@ fn migrate_staged_workflow_prompt(name: &str, original: &str) -> Option<String> 
     if !recognized {
         return None;
     }
-    // Upgrade only the shipped daily discovery cadence. Keep explicit custom
-    // schedules, disabled state and customized prompt bodies unchanged.
-    let frontmatter = if name == "workflow-discover" {
-        parts[1].replace("\nschedule: every 24h\n", "\nschedule: every 1h\n")
-    } else {
-        parts[1].to_owned()
+    // Migrate shipped high-frequency workflow schedules off polling without
+    // overriding user-customized schedules, enabled state, or custom prompts.
+    let frontmatter = match name {
+        "workflow-discover" => {
+            parts[1].replace("\nschedule: every 1h\n", "\nschedule: every 24h\n")
+        }
+        "workflow-deepen" | "workflow-review" | "workflow-maintain" => {
+            parts[1].replace("\nschedule: every 5m\n", "\nschedule: manual\n")
+        }
+        _ => parts[1].to_owned(),
     };
     if body == replacement && frontmatter == parts[1] {
         return None;
@@ -933,26 +964,65 @@ fn replace_prompt_body_when_hash_matches(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn default_discovery_cadence_upgrades_without_enabling_or_changing_custom_schedules() {
+    fn migrates_meeting_title_instructions_without_changing_user_settings() {
+        let prompt = bundled("meeting-summary");
+        let rule = section_between(prompt, "`-f` matters:", "\n\nstep 4").unwrap();
+        let stale = format!(
+            "{}\nMy custom instructions stay here.\n",
+            prompt
+                .replace(rule, LEGACY_MEETING_TITLE_SAVE_RULE)
+                .replace("enabled: true", "enabled: false")
+        );
+        let migrated = migrate_builtin_pipe_text("meeting-summary", &stale).unwrap();
+        assert!(migrated.contains("Naming the meeting is part of summarizing it"));
+        assert!(migrated.contains("If the title changed while you were working"));
+        assert!(migrated.contains("verify that the summary and any title you supplied are present"));
+        assert!(migrated.contains("skip the save and leave the title unchanged"));
+        assert!(migrated.contains("enabled: false"));
+        assert!(migrated.ends_with("My custom instructions stay here.\n"));
+        assert!(migrate_builtin_pipe_text("meeting-summary", &migrated).is_none());
+        assert!(migrate_builtin_pipe_text("day-recap", &stale).is_none());
+        assert!(migrate_builtin_pipe_text("meeting-summary", "My custom summary prompt").is_none());
+    }
+
+    #[test]
+    fn default_workflow_cadences_migrate_off_polling_without_changing_custom_schedules() {
         let bundled = super::bundled_prompt("workflow-discover").unwrap();
-        let daily = bundled.replace("schedule: every 1h", "schedule: every 24h");
+        let hourly = bundled.replace("schedule: every 24h", "schedule: every 1h");
         for enabled in ["false", "true"] {
-            let original = daily.replace("enabled: false", &format!("enabled: {enabled}"));
+            let original = hourly.replace("enabled: false", &format!("enabled: {enabled}"));
             let updated = super::migrate_builtin_pipe_text("workflow-discover", &original).unwrap();
-            assert!(updated.contains("schedule: every 1h"));
+            assert!(updated.contains("schedule: every 24h"));
             assert!(updated.contains(&format!("enabled: {enabled}")));
             assert!(super::migrate_builtin_pipe_text("workflow-discover", &updated).is_none());
         }
         assert!(super::migrate_builtin_pipe_text(
             "workflow-discover",
-            &daily.replace("every 24h", "every 48h")
+            &hourly.replace("every 1h", "every 48h")
         )
         .is_none());
         assert!(super::migrate_builtin_pipe_text(
             "workflow-discover",
-            &format!("{daily}\nOwner instructions")
+            &format!("{hourly}\nOwner instructions")
         )
         .is_none());
+
+        for name in ["workflow-deepen", "workflow-review", "workflow-maintain"] {
+            let bundled = super::bundled_prompt(name).unwrap();
+            let polling = bundled.replace("schedule: manual", "schedule: every 5m");
+            for enabled in ["false", "true"] {
+                let original = polling.replace("enabled: false", &format!("enabled: {enabled}"));
+                let updated = super::migrate_builtin_pipe_text(name, &original).unwrap();
+                assert!(updated.contains("schedule: manual"), "{name}");
+                assert!(updated.contains(&format!("enabled: {enabled}")), "{name}");
+                assert!(super::migrate_builtin_pipe_text(name, &updated).is_none());
+            }
+            assert!(super::migrate_builtin_pipe_text(
+                name,
+                &polling.replace("every 5m", "every 48h")
+            )
+            .is_none());
+        }
     }
     #[test]
     fn all_staged_workflow_prompts_upgrade_without_changing_user_configuration() {
@@ -972,43 +1042,14 @@ mod tests {
             ("workflow-deepen", include_str!("../../assets/pipes/legacy-workflow-prompts/before-knowledge-work-workflow-deepen.md")),
             ("workflow-review", include_str!("../../assets/pipes/legacy-workflow-prompts/before-knowledge-work-workflow-review.md")),
             ("workflow-maintain", include_str!("../../assets/pipes/legacy-workflow-prompts/before-knowledge-work-workflow-maintain.md")),
-            ("workflow-activity", include_str!("../../assets/pipes/legacy-workflow-prompts/before-shared-runtime-workflow-activity.md")),
-            ("workflow-discovery", include_str!("../../assets/pipes/legacy-workflow-prompts/before-resolved-exclusions-workflow-discovery.md")),
-            ("workflow-activity", include_str!("../../assets/pipes/legacy-workflow-prompts/before-bounded-activity-workflow-activity.md")),
-            ("workflow-activity", include_str!("../../assets/pipes/legacy-workflow-prompts/before-context-api-workflow-activity.md")),
-            ("workflow-discovery", include_str!("../../assets/pipes/legacy-workflow-prompts/before-bounded-review-workflow-discovery.md")),
-            ("workflow-timing", include_str!("../../assets/pipes/legacy-workflow-prompts/before-bounded-review-workflow-timing.md")),
-            ("workflow-activity", include_str!("../../assets/pipes/legacy-workflow-prompts/before-normal-tools-workflow-activity.md")),
-            ("workflow-patterns", include_str!("../../assets/pipes/legacy-workflow-prompts/before-normal-tools-workflow-patterns.md")),
-            ("workflow-procedures", include_str!("../../assets/pipes/legacy-workflow-prompts/before-normal-tools-workflow-procedures.md")),
-            ("workflow-timing", include_str!("../../assets/pipes/legacy-workflow-prompts/before-normal-tools-workflow-timing.md")),
-            ("workflow-discovery", include_str!("../../assets/pipes/legacy-workflow-prompts/before-normal-tools-workflow-discovery.md")),
-            (
-                "workflow-activity",
-                include_str!("../../assets/pipes/legacy-workflow-prompts/workflow-activity.md"),
-            ),
-            (
-                "workflow-patterns",
-                include_str!("../../assets/pipes/legacy-workflow-prompts/workflow-patterns.md"),
-            ),
-            (
-                "workflow-procedures",
-                include_str!("../../assets/pipes/legacy-workflow-prompts/workflow-procedures.md"),
-            ),
-            (
-                "workflow-timing",
-                include_str!("../../assets/pipes/legacy-workflow-prompts/workflow-timing.md"),
-            ),
-            (
-                "workflow-discovery",
-                include_str!("../../assets/pipes/legacy-workflow-prompts/workflow-discovery.md"),
-            ),
         ];
         for (name, old) in fixtures {
             for enabled in ["true", "false"] {
                 let original = old
                     .replace("enabled: false", &format!("enabled: {enabled}"))
-                    .replace("every 24h", "every 48h");
+                    .replace("every 24h", "every 48h")
+                    .replace("every 1h", "every 48h")
+                    .replace("every 5m", "every 48h");
                 let updated = super::migrate_builtin_pipe_text(name, &original).unwrap();
                 let original_config: serde_yaml::Value =
                     serde_yaml::from_str(original.splitn(3, "---").nth(1).unwrap()).unwrap();
@@ -1044,54 +1085,62 @@ mod tests {
     }
 
     #[test]
-    fn workflow_migration_preserves_consent_and_customization() {
-        let legacy = include_str!("../../assets/pipes/workflow-discovery/legacy-v1.md");
-        let enabled = legacy
-            .replace("enabled: false", "enabled: true")
-            .replace("every 24h", "every 48h");
-        let migrated = super::migrate_builtin_pipe_text("workflow-discovery", &enabled).unwrap();
-        assert!(migrated.contains("enabled: true"));
-        assert!(migrated.contains("every 48h"));
-        assert!(migrated.contains("pipe_completed:workflow-timing"));
-        assert!(migrated.contains("Api(GET /workflows/pipeline)"));
-        assert!(super::migrate_builtin_pipe_text("workflow-discovery", &migrated).is_none());
-        assert!(super::migrate_builtin_pipe_text(
-            "workflow-discovery",
-            &format!("{legacy}\nMy custom instruction")
+    fn retired_legacy_workflow_pipes_are_not_bundled_and_existing_copies_are_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipes_dir = dir.path().join("pipes");
+        std::fs::create_dir_all(&pipes_dir).unwrap();
+
+        let legacy_dir = pipes_dir.join("workflow-discovery");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_file = legacy_dir.join("pipe.md");
+        std::fs::write(
+            &legacy_file,
+            "---\nschedule: every 24h\nenabled: true\n---\nlegacy prompt\n",
         )
-        .is_none());
+        .unwrap();
+
+        let manager = super::super::PipeManager::new(
+            pipes_dir.clone(),
+            Default::default(),
+            None,
+            Default::default(),
+        );
+        manager.install_builtin_pipes().unwrap();
+
+        for retired in [
+            "workflow-activity",
+            "workflow-patterns",
+            "workflow-procedures",
+            "workflow-timing",
+        ] {
+            assert!(
+                !pipes_dir.join(retired).join("pipe.md").exists(),
+                "{retired} should not be installed on fresh setups"
+            );
+        }
+        let content = std::fs::read_to_string(&legacy_file).unwrap();
+        assert!(content.contains("\nenabled: false\n"));
+        assert!(!content.contains("\nenabled: true\n"));
     }
     #[test]
-    fn workflow_notification_upgrade_preserves_settings_and_custom_prompts() {
-        let old =
-            include_str!("../../assets/pipes/workflow-discovery/legacy-before-notifications.md");
-        for enabled in ["false", "true"] {
-            let original = old
-                .replace("enabled: false", &format!("enabled: {enabled}"))
-                .replace("every 24h", "every 48h");
-            let updated =
-                super::migrate_builtin_pipe_text("workflow-discovery", &original).unwrap();
-            assert!(updated.contains(&format!("enabled: {enabled}")));
-            assert!(updated.contains("every 48h"));
-            assert!(updated.contains("Api(GET /feedback)"));
-            assert!(updated.contains("Api(POST /notify)"));
-            assert_eq!(
-                updated.splitn(3, "---").nth(2).unwrap().trim(),
-                super::bundled_prompt("workflow-discovery")
-                    .unwrap()
-                    .splitn(3, "---")
-                    .nth(2)
-                    .unwrap()
-                    .trim()
-            );
-            assert!(super::migrate_builtin_pipe_text("workflow-discovery", &updated).is_none());
-            assert!(super::migrate_builtin_pipe_text(
-                "workflow-discovery",
-                &format!("{original}\nMy custom instruction")
-            )
-            .is_none());
-        }
+    fn retires_gemma_media_in_existing_builtin_without_changing_frontmatter() {
+        let bundled = super::bundled_prompt("meeting-summary").unwrap();
+        let current = super::meeting_summary_media_step().unwrap();
+        let legacy = bundled.replace(current, super::LEGACY_V38_MEETING_MEDIA);
+        let fixed = super::migrate_builtin_pipe_text("meeting-summary", &legacy).unwrap();
+        assert!(!fixed.contains("gemma4-e4b"));
+        assert!(fixed.contains("model has been retired"));
+        assert_eq!(
+            fixed.splitn(3, "---").nth(1),
+            legacy.splitn(3, "---").nth(1)
+        );
+        assert!(super::migrate_builtin_pipe_text("meeting-summary", &fixed).is_none());
+        assert!(
+            super::migrate_builtin_pipe_text("meeting-summary", "My custom meeting prompt")
+                .is_none()
+        );
     }
+
     use super::*;
     use crate::pipes::{parse_frontmatter, PipeManager};
     use std::collections::HashMap;

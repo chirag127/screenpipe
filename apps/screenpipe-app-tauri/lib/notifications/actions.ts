@@ -7,14 +7,11 @@ import { emit } from "@tauri-apps/api/event";
 import { commands } from "@/lib/utils/tauri";
 import { localFetch, isLocalApiUrl } from "@/lib/api";
 import { showChatWithPrefill } from "@/lib/chat-utils";
-import {
-  artifactOpenRequestFromUrl,
-  OPEN_BRAIN_ARTIFACT_EVENT,
-} from "@/lib/artifact-deeplink";
+
+export const CALENDAR_CONNECTIONS_URL = "screenpipe://calendar-connections";
 
 const GENERIC_DEEPLINK_MOUNT_DELAY_MS = 150;
 const MEETING_DEEPLINK_RETRY_DELAYS_MS = [0, 250, 750, 1500] as const;
-const ARTIFACT_DEEPLINK_RETRY_DELAYS_MS = [0, 250, 750, 1500] as const;
 
 // A single action attached to a notification. Carried both by the transient
 // notification panel (toast) and — once persisted — by the notification
@@ -54,6 +51,7 @@ export interface NotificationAction {
   deeplinkUrl?: string;
   method?: string;
   body?: Record<string, unknown>;
+  screen_detail?: Record<string, unknown>;
   toast?: string;
   open_in_chat?: boolean;
 }
@@ -93,10 +91,8 @@ export function parseMeetingDeeplink(url: string): {
 }
 
 export function windowForDeeplink(url: string) {
+  if (url === CALENDAR_CONNECTIONS_URL) return { Home: { page: "connections&category=Calendar" } };
   if (workflowReviewLink(url)) return { Home: { page: "home" } };
-  if (artifactOpenRequestFromUrl(url, "notification")) {
-    return { Home: { page: "brain" } };
-  }
   if (isMeetingDeeplink(url)) return { Home: { page: "meetings" } };
   if (isActivityDeeplink(url)) return { Home: { page: "activity" } };
   return "Main";
@@ -106,10 +102,6 @@ export function windowForDeeplink(url: string) {
  * Local file a notification action points at, or null. Covers the two shapes
  * producers use: `screenpipe://view?path=…` (what the /notify body rewriter
  * emits) and raw `file://` URLs (what pipes tend to put in link actions).
- *
- * Notification file links recover into the Brain artifact detail. This helper
- * remains exported for callers that only need to detect or inspect the legacy
- * path form.
  */
 export function viewerPathFromNotificationUrl(url: string): string | null {
   let parsed: URL;
@@ -124,7 +116,7 @@ export function viewerPathFromNotificationUrl(url: string): string | null {
   ) {
     return parsed.searchParams.get("path");
   }
-  if (parsed.protocol === "file:") {
+  if (parsed.protocol === "file:" && (!parsed.hostname || parsed.hostname === "localhost")) {
     let path = parsed.pathname;
     try {
       path = decodeURIComponent(path);
@@ -149,6 +141,7 @@ export async function routeNotificationDeeplink(
   deps: {
     showWindowActivated?: typeof commands.showWindowActivated;
     emitEvent?: typeof emit;
+    openViewerWindow?: typeof commands.openViewerWindow;
     sleepMs?: (ms: number) => Promise<void>;
   } = {},
 ): Promise<void> {
@@ -156,6 +149,13 @@ export async function routeNotificationDeeplink(
     deps.showWindowActivated ?? commands.showWindowActivated;
   const emitEvent = deps.emitEvent ?? emit;
   const sleepMs = deps.sleepMs ?? sleep;
+
+  if (url === CALENDAR_CONNECTIONS_URL) {
+    const shown = await showWindowActivated(windowForDeeplink(url));
+    if (shown?.status === "error") throw new Error("Could not open calendar connections");
+    await emitEvent("navigate", { url: "/home?section=connections&category=Calendar" });
+    return;
+  }
 
   const review = workflowReviewLink(url);
   if (review) {
@@ -171,16 +171,11 @@ export async function routeNotificationDeeplink(
     }
     return;
   }
-  const artifactRequest = artifactOpenRequestFromUrl(url, "notification");
-  if (artifactRequest) {
-    await showWindowActivated({ Home: { page: "brain" } });
-    for (const delayMs of ARTIFACT_DEEPLINK_RETRY_DELAYS_MS) {
-      if (delayMs > 0) {
-        await sleepMs(delayMs);
-      }
-      await emitEvent("navigate", { url: "/home?section=brain" });
-      await emitEvent(OPEN_BRAIN_ARTIFACT_EVENT, artifactRequest);
-    }
+  const viewerPath = viewerPathFromNotificationUrl(url);
+  if (viewerPath) {
+    const openViewerWindow = deps.openViewerWindow ?? commands.openViewerWindow;
+    const result = await openViewerWindow(viewerPath);
+    if (result.status === "error") throw new Error(result.error);
     return;
   }
 
@@ -213,6 +208,7 @@ export interface ExecuteActionContext {
   sourceId?: string;
   /** Fallback target for a "source" action that omits its own url. */
   sourceUrl?: string;
+  onScreenDetailError?: () => void;
 }
 
 /**
@@ -348,6 +344,34 @@ export async function executeNotificationAction(
       break;
     }
     case "meeting_join": {
+      if (action.screen_detail) {
+        const controller = new AbortController();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            localFetch("/capture/hd/start", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(action.screen_detail),
+              signal: controller.signal,
+              redirect: "error",
+            }).then((response) => {
+              if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            }),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                controller.abort();
+                reject(new Error("HD recording timed out"));
+              }, 3000);
+            }),
+          ]);
+        } catch (error) {
+          console.warn("meeting join HD recording failed", error);
+          ctx.onScreenDetailError?.();
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       if (action.url) {
         const { open } = await import("@tauri-apps/plugin-shell");
         await open(action.url);

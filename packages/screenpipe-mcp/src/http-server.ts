@@ -30,9 +30,13 @@ import {
   flushMcpTelemetry,
   initMcpTelemetry,
 } from "./telemetry";
+import { createCallObserver, currentMcpRequestId, observeSearchResult } from "./call-observation";
+import { formatSearchHit, searchContentCap, searchResultHeader } from "./search-result";
+import { CHAT_SEARCH_TOOL, searchChats } from "./chat-search";
 import { PKG_VERSION } from "./version";
+import { BUNDLED_SKILLS_TOOL, readBundledSkills } from "./bundled-skills";
 import { normalizeTimeFields } from "./time-normalization";
-import { createMcpQualifiedValueReporter, resolveMcpClient, type McpClient } from "./qualified-value";
+import { resolveMcpClient, type McpClient } from "./qualified-value";
 
 // ── CLI parsing ─────────────────────────────────────────────────────────
 
@@ -123,20 +127,35 @@ export function isLoopbackRequest(req: { socket: { remoteAddress?: string } }): 
 }
 
 /**
- * Authorization decision. Loopback is always allowed; non-loopback requires
+ * Authorization decision. Literal loopback hosts with no foreign Origin are allowed; other requests require
  * a matching bearer token when one is configured. If no api key is set
  * (loopback-only deployment), non-loopback shouldn't even be reachable —
  * but we still 401 it as belt-and-suspenders.
  */
 export function isAuthorized(
-  req: { socket: { remoteAddress?: string }; headers: { authorization?: string } },
+  req: { socket: { remoteAddress?: string }; headers: { authorization?: string; host?: string; origin?: string } },
   apiKey: string | undefined
 ): boolean {
-  if (isLoopbackRequest(req)) return true;
+  // The socket alone is insufficient: a browser can resolve an attacker-owned
+  // hostname to loopback, or call localhost with a foreign Origin.
+  if (isLoopbackRequest(req) && isTrustedLocalHost(req.headers.host)
+      && (req.headers.origin === undefined || isTrustedLocalOrigin(req.headers.origin))) return true;
   if (!apiKey) return false;
   const expected = `Bearer ${apiKey}`;
   const got = req.headers.authorization ?? "";
   return constantTimeEq(got, expected);
+}
+
+function isTrustedLocalHost(host: string | undefined): boolean {
+  if (!host) return false;
+  // Match the raw authority, not URL-normalized input (userinfo, paths and
+  // numeric aliases must not acquire localhost privileges).
+  return /^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/i.test(host);
+}
+
+function isTrustedLocalOrigin(origin: string): boolean {
+  const match = /^https?:\/\/([^/?#]+)$/.exec(origin);
+  return match !== null && isTrustedLocalHost(match[1]);
 }
 
 /** Constant-time string compare to keep timing attacks off the table. */
@@ -154,7 +173,7 @@ const TOOLS = [
     name: "search_content",
     description:
       "Search screenpipe's recorded content: screen text, audio transcriptions, input events, and parsed app data. " +
-      "Returns timestamped results with app context. " +
+      "Returns timestamped results with app context and starred markers. For starred work, set starred_only=true and a time range. " +
       "Call with no parameters to get recent activity.",
     inputSchema: {
       type: "object" as const,
@@ -171,6 +190,7 @@ const TOOLS = [
           default: "all",
         },
         limit: { type: "integer", description: "Max results. Default: 10" },
+        max_content_length: { type: "integer", minimum: 0, description: "Text characters per result; default 1000. Use 0 only for an explicitly scoped full-text read." },
         offset: { type: "integer", description: "Skip N results for pagination. Default: 0" },
         start_time: {
           type: "string",
@@ -180,6 +200,8 @@ const TOOLS = [
           type: "string",
           description: "ISO 8601, relative, or local calendar ('today', 'yesterday', 'tomorrow', 'YYYY-MM-DD')",
         },
+        starred_only: { type: "boolean", description: "Only captures inside starred intervals; applied before pagination. Omit for unrelated searches." },
+        starred_session_id: { type: "string", description: "Optional known session ID to restrict the search." },
         app_name: {
           type: "string",
           description: "Filter by app (e.g., 'Google Chrome', 'Slack', 'zoom.us')",
@@ -208,6 +230,7 @@ function makeFetchAPI(screenpipePort: number, client: () => McpClient) {
       headers: {
         "Content-Type": "application/json",
         ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        ...(currentMcpRequestId() ? { "x-screenpipe-request-id": currentMcpRequestId()! } : {}),
         "x-screenpipe-client": "mcp",
         "x-screenpipe-agent": client(),
         ...options.headers,
@@ -218,7 +241,6 @@ function makeFetchAPI(screenpipePort: number, client: () => McpClient) {
 async function handleSearchContent(
   fetchAPI: ReturnType<typeof makeFetchAPI>,
   args: Record<string, unknown>,
-  qualifiedValue: ReturnType<typeof createMcpQualifiedValueReporter>,
 ) {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(normalizeTimeFields(args))) {
@@ -229,12 +251,15 @@ async function handleSearchContent(
 
   const response = await fetchAPI(`/search?${params.toString()}`);
   if (!response.ok) {
-    throw new Error(`HTTP error: ${response.status}`);
+    const body = await response.json().catch(() => ({}));
+    const detail = typeof body?.error === "string" ? `: ${body.error.slice(0, 500)}` : "";
+    throw Object.assign(new Error(`HTTP error: ${response.status}${detail}`), { status: response.status });
   }
 
   const data = await response.json();
   const results = data.data || [];
   const pagination = data.pagination || {};
+  observeSearchResult(results.length, false);
 
   if (results.length === 0) {
     return {
@@ -247,45 +272,12 @@ async function handleSearchContent(
     };
   }
 
-  const formattedResults: string[] = [];
-  for (const result of results) {
-    const content = result.content;
-    if (!content) continue;
-
-    if (result.type === "OCR") {
-      formattedResults.push(
-        `[OCR] ${content.app_name || "?"} | ${content.window_name || "?"}\n` +
-          `${content.timestamp || ""}\n` +
-          `${content.text || ""}`
-      );
-    } else if (result.type === "Audio") {
-      formattedResults.push(
-        `[Audio] ${content.device_name || "?"}\n` +
-          `${content.timestamp || ""}\n` +
-          `${content.transcription || ""}`
-      );
-    } else if (result.type === "UI" || result.type === "Accessibility") {
-      formattedResults.push(
-        `[Accessibility] ${content.app_name || "?"} | ${content.window_name || "?"}\n` +
-          `${content.timestamp || ""}\n` +
-          `${content.text || ""}`
-      );
-    } else if (result.type === "Parsed") {
-      formattedResults.push(
-        `[Parsed] ${content.app_name || "?"} | ${content.window_name || "?"} | frame ${content.frame_id || "?"}\n` +
-          `${content.timestamp || ""}\n` +
-          `${content.text || ""}`
-      );
-    }
-  }
-
-  const header =
-    `Results: ${results.length}/${pagination.total || "?"}` +
-    (pagination.total > results.length
-      ? ` (use offset=${(pagination.offset || 0) + results.length} for more)`
-      : "");
-
-  if (formattedResults.length > 0) qualifiedValue.searchResult();
+  const cap = searchContentCap(args.max_content_length);
+  const hits = results.map((result: unknown) => formatSearchHit(result, cap))
+    .filter((hit: ReturnType<typeof formatSearchHit>) => hit !== null);
+  observeSearchResult(results.length, hits.some((hit: NonNullable<ReturnType<typeof formatSearchHit>>) => hit.truncated));
+  const formattedResults = hits.map((hit: NonNullable<ReturnType<typeof formatSearchHit>>) => hit.text);
+  const header = searchResultHeader(results.length, pagination);
 
   return {
     content: [
@@ -314,19 +306,25 @@ function createMcpServer(screenpipePort: number): Server {
   // never carry over to another connected client.
   const client = () => resolveMcpClient(process.env.SCREENPIPE_MCP_CLIENT, s.getClientVersion()?.name);
   const fetchAPI = makeFetchAPI(screenpipePort, client);
-  const qualifiedValue = createMcpQualifiedValueReporter((payload) =>
-    fetchAPI("/internal/telemetry/mcp-value", { method: "POST", body: JSON.stringify(payload) }),
-    client,
-  );
 
-  s.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+  s.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOLS, CHAT_SEARCH_TOOL, BUNDLED_SKILLS_TOOL] }));
 
-  s.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
-    if (!args) throw new Error("Missing arguments");
-    if (name === "search_content") return handleSearchContent(fetchAPI, args, qualifiedValue);
-    throw new Error(`Unknown tool: ${name}`);
+  const observeCall = createCallObserver({
+    tools: [...TOOLS.map(tool => tool.name), CHAT_SEARCH_TOOL.name, BUNDLED_SKILLS_TOOL.name], transport: "http", client,
+    send: async (payload, signal) => {
+      const response = await fetchAPI("/internal/telemetry/mcp-call", { method: "POST", body: JSON.stringify(payload), signal });
+      if (!response.ok) throw new Error("Telemetry unavailable");
+    },
   });
+  s.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(request.params.name, async () => {
+    const { name, arguments: suppliedArgs } = request.params;
+    const args = suppliedArgs ?? (name === CHAT_SEARCH_TOOL.name ? {} : undefined);
+    if (name === BUNDLED_SKILLS_TOOL.name) return readBundledSkills(args);
+    if (!args) throw Object.assign(new Error("Missing arguments"), { status: 400 });
+    if (name === CHAT_SEARCH_TOOL.name) return searchChats(args, fetchAPI);
+    if (name === "search_content") return handleSearchContent(fetchAPI, args);
+    throw Object.assign(new Error(`Unknown tool: ${name}`), { status: 400 });
+  }));
 
   return s;
 }

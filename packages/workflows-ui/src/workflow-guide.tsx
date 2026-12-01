@@ -1,9 +1,10 @@
 // screenpipe — AI that knows everything you've seen, said, or heard
 // https://screenpipe.com
 "use client";
+import { exportGuideHtml } from "./guide-images";
+import { SourceSopScreenshot } from "./source-sop-screenshot";
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import {
-  ArrowLeft,
   ArrowDown,
   ArrowUp,
   BookOpen,
@@ -11,8 +12,9 @@ import {
   Download,
   ExternalLink,
   ImageOff,
+  ImagePlus,
   Loader2,
-  GripVertical,
+  List,
   MoreHorizontal,
   Plus,
   Trash2,
@@ -21,15 +23,24 @@ import {
 import type { WorkflowMap } from "./model";
 import type { WorkflowsPlatform } from "./platform";
 import {
-  guideHtml,
-  guideImage,
-  guideSourceImage,
+  guideMarkdown,
+  guideWithBlockIds,
+  guideScreenshot,
+  guideStepIncludesImage,
+  guideSourceStage,
+  guideNeedsSourceReview,
+  guideSourceImages,
   type WorkflowGuide as Guide,
 } from "./guide";
 import { WorkflowRichText } from "./rich-text";
 import { InlineText } from "./inline-text";
+import { DocumentBlockEditor, type DocumentBlock } from "./document-block-editor";
+import { DocumentActions, DocumentToolbar, type LibraryShareDocument } from "./document-actions";
 import { SopDocument } from "./sop-document";
 import { GuideAssistant } from "./guide-assistant";
+import { GuideSourceReview } from "./guide-source-review";
+import { SopScreenshot } from "./sop-screenshot";
+import { GuideVideoPanel, type GuideVideoHandle } from "./guide-video-panel";
 import styles from "./workflow-guide.module.css";
 import { useGT } from "gt-react";
 
@@ -37,26 +48,40 @@ export function WorkflowGuide({
   workflow,
   platform,
   close,
+  backLabel = "Back to workflow",
+  sourceMissing = false,
+  loadScreenshot,
+  onShareDocument,
+  downloadDocument,
 }: {
   workflow: WorkflowMap;
   platform: NonNullable<WorkflowsPlatform["guides"]>;
   close: () => void;
+  onShareDocument?: (document: LibraryShareDocument) => void;
+  downloadDocument?: (content: string, filename: string) => Promise<boolean>;
+  backLabel?: string;
+  sourceMissing?: boolean;
+  loadScreenshot?: WorkflowsPlatform["loadWorkflowScreenshot"];
 }) {
   const ui = useGT();
   const [promptRequest, setPromptRequest] = useState<{
     id: string;
     text: string;
   }>();
+  const [videoMode, setVideoMode] = useState(false);
+  const [videoOpen, setVideoOpen] = useState(false);
+  const [videoBusy, setVideoBusy] = useState(false);
+  const videoRequested = useRef(false);
+  const [videoContainer, setVideoContainer] = useState<HTMLDivElement | null>(null);
+  const videoHandle = useRef<GuideVideoHandle>(null);
   const [draft, setDraft] = useState<Guide | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
-  const [dragOver, setDragOver] = useState<number | null>(null);
   const [announcement, setAnnouncement] = useState("");
-  const dragging = useRef<number | null>(null);
-  const stepKeys = useRef<string[]>([]);
   const root = useRef<HTMLDivElement>(null);
-  const [images, setImages] = useState(false);
+  const [images, setImages] = useState(true);
+  const [outlineOpen, setOutlineOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [openingWeb, setOpeningWeb] = useState(false);
   const webDialog = useRef<HTMLDialogElement>(null);
@@ -90,10 +115,10 @@ export function WorkflowGuide({
     setBusy(true);
     setError("");
     try {
-      const existing = await platform.load(workflow);
+      const loaded = await platform.load(workflow);
+      const existing = loaded ? guideWithBlockIds(loaded) : null;
       if (version !== loadVersion.current) return;
       if (existing) {
-        stepKeys.current = existing.steps.map(() => crypto.randomUUID());
         latest.current = existing;
         setDraft(existing);
         setSaved("Saved on this device");
@@ -129,12 +154,19 @@ export function WorkflowGuide({
       .getElementById(event.currentTarget.hash.slice(1))
       ?.scrollIntoView({ block: "start" });
   }
-  const stale = draft && draft.sourceRevision !== (workflow.revision ?? 0);
+  const stale = draft !== null && (sourceMissing || guideNeedsSourceReview(draft, workflow));
+  async function reconnectSources(next: Guide) {
+    const before = latest.current;
+    await persist(next);
+    if (latest.current !== before) return;
+    latest.current = next;
+    setDraft(next);
+  }
   function moveStep(from: number, to: number) {
     const current = latest.current;
     if (!current || from === to || to < 0 || to >= current.steps.length) return;
     root.current
-      ?.querySelectorAll<HTMLDetailsElement>("details[data-step-actions][open]")
+      ?.querySelectorAll<HTMLDetailsElement>("details[data-step-actions][open], details[data-screenshot-actions][open]")
       .forEach((menu) => {
         menu.open = false;
         menu.querySelector("summary")?.focus();
@@ -142,9 +174,18 @@ export function WorkflowGuide({
     const steps = [...current.steps];
     const [step] = steps.splice(from, 1);
     steps.splice(to, 0, step);
-    const [key] = stepKeys.current.splice(from, 1);
-    stepKeys.current.splice(to, 0, key);
-    update({ ...current, steps });
+    const layout = current.documentLayout;
+    let documentLayout = layout;
+    if (layout) {
+      const moving = layout.order.filter(id => id.startsWith(`step/${step.blockId}/`));
+      const order = layout.order.filter(id => !moving.includes(id));
+      const target = current.steps[to].blockId;
+      const targets = order.map((id, index) => id.startsWith(`step/${target}/`) ? index : -1).filter(index => index >= 0);
+      const insert = targets.length ? (to < from ? targets[0] : targets[targets.length - 1] + 1) : order.length;
+      order.splice(insert, 0, ...moving);
+      documentLayout = { ...layout, order };
+    }
+    update({ ...current, steps, documentLayout });
     setAnnouncement(`Step moved to position ${to + 1}`);
   }
   function changeStep(index: number, patch: Partial<Guide["steps"][number]>) {
@@ -161,7 +202,7 @@ export function WorkflowGuide({
     const dismiss = (event: PointerEvent) => {
       root.current
         ?.querySelectorAll<HTMLDetailsElement>(
-          "details[data-step-actions][open]",
+          "details[data-step-actions][open], details[data-screenshot-actions][open]",
         )
         .forEach((menu) => {
           if (event.target instanceof Node && !menu.contains(event.target))
@@ -194,17 +235,7 @@ export function WorkflowGuide({
       <span role="status" className={styles.srOnly}>
         {announcement}
       </span>
-      <header className={styles.toolbar}>
-        <button
-          onClick={() => {
-            close();
-          }}
-        >
-          <ArrowLeft size={16} />
-          Back to workflow
-        </button>
-        <div>
-          <span role="status" className={styles.saveStatus} title={saved}>
+      <DocumentToolbar backLabel={backLabel} onBack={close} status={<span role="status" className={styles.saveStatus} title={saved}>
             {saved.startsWith("Could not") ? (
               saved
             ) : (
@@ -227,7 +258,7 @@ export function WorkflowGuide({
                 </span>
               </>
             )}
-          </span>
+          </span>}>
           {draft && saved.startsWith("Could not") && (
             <button
               onClick={() =>
@@ -239,6 +270,18 @@ export function WorkflowGuide({
           )}
           {draft && (
             <>
+              <button type="button" className={styles.actionButton} aria-label={ui("Contents")} title={ui("Contents")} aria-expanded={outlineOpen} onClick={() => setOutlineOpen(!outlineOpen)}><List size={16} aria-hidden="true" /></button>
+              <DocumentActions document={{ kind: "sop", title: draft.title, markdown: guideMarkdown(draft) }} onShare={platform.openWeb ? () => { setWebError(""); webDialog.current?.showModal(); } : onShareDocument} download={downloadDocument} />
+              {platform.video && <GuideVideoPanel container={videoContainer} onOpenChange={setVideoOpen} ref={videoHandle} guide={draft} workflow={workflow} platform={platform.video} loadScreenshot={platform.loadScreenshot} loadSourceScreenshot={platform.loadSourceScreenshot} save={persist} onVideoMode={setVideoMode} onLayoutChange={videoLayout => update({ ...latest.current!, videoLayout })} assistantBusy={videoBusy} onCreate={platform.video.edit ? () => {
+                if (videoRequested.current) return;
+                videoRequested.current = true;
+                setVideoBusy(true);
+                setVideoMode(true);
+                setPromptRequest({ id: crypto.randomUUID(), text: "Create a narrated video from this SOP using its current script and screenshots." });
+              } : undefined} onReconnect={sourceMissing ? undefined : reconnectSources} onReset={async () => {
+                const { video: _video, ...next } = draft;
+                await persist(next); latest.current = next; setDraft(next);
+              }} />}
               {platform.openWeb && (
                 <button
                   className={styles.actionButton}
@@ -250,7 +293,6 @@ export function WorkflowGuide({
                   }}
                 >
                   <ExternalLink size={16} aria-hidden="true" />
-                  {ui("Open on web")}
                 </button>
               )}
               <button
@@ -258,30 +300,44 @@ export function WorkflowGuide({
                 aria-label={ui("Export SOP")}
                 title={ui("Export SOP")}
                 onClick={() => {
-                  setImages(false);
+                  setImages(true);
                   setExportError("");
                   dialog.current?.showModal();
                 }}
               >
                 <Download size={16} aria-hidden="true" />
-                {ui("Export")}
               </button>
             </>
           )}
-        </div>
-      </header>
+      </DocumentToolbar>
+      <div ref={setVideoContainer} />
       {!busy && !error && (
         <GuideAssistant
+          videoMode={videoMode}
+          onVideoBusyChange={(working) => {
+            videoRequested.current = working;
+            setVideoBusy(working);
+          }}
+          showVideo={(guide, result) => {
+            if (!videoHandle.current) throw new Error("Open an SOP before creating its video.");
+            videoHandle.current.show(guide, result);
+          }}
+          renderVideo={(guide, signal, progress) => {
+            if (!videoHandle.current) throw new Error("Open an SOP before creating its video.");
+            return videoHandle.current.generate(guide, signal, progress);
+          }}
           guide={draft}
           workflow={workflow}
           platform={platform}
           promptRequest={promptRequest}
           update={async (next) => {
-            await persist(next);
+            const original = latest.current;
+            const identified = guideWithBlockIds(next);
+            await persist(identified);
             if (!mounted.current) return;
-            stepKeys.current = next.steps.map(() => crypto.randomUUID());
-            latest.current = next;
-            setDraft(next);
+            if (latest.current !== original) throw new Error("The SOP changed while the assistant was saving. Your newer edit was kept.");
+            latest.current = identified;
+            setDraft(identified);
           }}
         />
       )}
@@ -304,9 +360,9 @@ export function WorkflowGuide({
           </button>
         </div>
         <p>
-          Save this SOP’s text to your Screenpipe account to edit and share it.
-          Recordings and screenshots stay on this device. Existing web edits are
-          preserved.
+          Save this SOP and its included images to your Screenpipe account.
+          Remove any image from the SOP before continuing if you don’t want to share it.
+          Your draft stays private until you publish it on the web. Existing web edits are preserved.
         </p>
         {webError && <p role="alert">{webError}</p>}
         <div className={styles.dialogActions}>
@@ -324,7 +380,7 @@ export function WorkflowGuide({
               setOpeningWeb(true);
               setWebError("");
               try {
-                await platform.openWeb?.(draft);
+                await platform.openWeb?.(draft, workflow);
                 webDialog.current?.close();
               } catch (e) {
                 setWebError(
@@ -350,8 +406,8 @@ export function WorkflowGuide({
           {error && <button onClick={() => void openGuide()}>Try again</button>}
         </SopDocument>
       ) : (
-        <div className={styles.layout}>
-          <aside className={styles.outline}>
+        <div className={`${styles.layout} ${outlineOpen ? styles.withOutline : ""}`} hidden={videoOpen}>
+          <aside className={styles.outline} hidden={!outlineOpen}>
             <p className={styles.eyebrow}>In this guide</p>
             <a onClick={jump} href="#guide-prerequisites">
               Before you start
@@ -379,92 +435,16 @@ export function WorkflowGuide({
             onTitleChange={(title) => update({ ...draft, title })}
             subtitle={<>{draft.steps.length} steps · Draft for review</>}
           >
-            <InlineText
-              label="Guide summary"
-              value={draft.summary}
-              onChange={(summary) => update({ ...draft, summary })}
-            />
-            {stale && (
-              <p className={styles.notice}>
-                This workflow has changed since the SOP was drafted. Your edits
-                are preserved. Screenshots are unavailable until the SOP is
-                reconciled with the new revision.
-              </p>
-            )}
-            {lines(
-              "Before you start",
-              "prerequisites",
-              "No prerequisites confirmed yet. Add the information someone needs before starting.",
-            )}
-            <div className={styles.steps}>
-              {draft.steps.map((step, i) => {
-                const image =
-                  !stale && step.includeImage
-                    ? guideImage(workflow, step.sourceStage, step.imageReview)
-                    : null;
-                const source = !stale
-                  ? guideSourceImage(workflow, step.sourceStage)
-                  : null;
-                return (
-                  <section
-                    className={`${styles.step} ${dragOver === i ? styles.drop : ""}`}
-                    key={stepKeys.current[i] ?? i}
-                    id={`guide-step-${i}`}
-                    onDragOverCapture={(event) => {
-                      if (dragging.current !== null) {
-                        event.preventDefault();
-                        event.dataTransfer.dropEffect = "move";
-                        setDragOver(i);
-                      }
-                    }}
-                    onDragLeave={(event) => {
-                      if (
-                        !event.currentTarget.contains(
-                          event.relatedTarget as Node,
-                        )
-                      )
-                        setDragOver(null);
-                    }}
-                    onDropCapture={(event) => {
-                      if (dragging.current !== null) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        moveStep(dragging.current, i);
-                        dragging.current = null;
-                        setDragOver(null);
-                      }
-                    }}
-                  >
+            {stale && (sourceMissing ? <p className={styles.notice}>The source workflow is unavailable. Your saved SOP is still editable.</p> : <GuideSourceReview key={`${draft.sourceRevision}:${workflow.revision}`} guide={draft} workflow={workflow} onApply={reconnectSources} />)}
+            <DocumentBlockEditor layout={draft.documentLayout} onChange={documentLayout => update({ ...latest.current!, documentLayout })} blocks={[
+              {id: "summary", label: "Guide summary", content: <InlineText label="Guide summary" value={draft.summary} onChange={summary => update({...latest.current!, summary})} />},
+              {id: "prerequisites", label: "Before you start", content: lines("Before you start", "prerequisites", "Add prerequisites…")},
+              ...draft.steps.flatMap((step, i): DocumentBlock[] => {
+                const sourceStage = guideSourceStage(draft, step, workflow) ?? null;
+                const id = `step/${step.blockId ?? `step-${i}`}`;
+                return [
+                  {id: `${id}/title`, label: `Step ${i + 1} heading`, content: <section id={`guide-step-${i}`} className={styles.step}>
                     <div className={styles.stepHeading}>
-                      <button
-                        className={styles.grip}
-                        aria-label={`Reorder step ${i + 1}`}
-                        title="Drag to reorder. Use Alt + arrow keys to move."
-                        draggable
-                        onDragStart={(event) => {
-                          dragging.current = i;
-                          event.dataTransfer.effectAllowed = "move";
-                          event.dataTransfer.setData(
-                            "application/x-screenpipe-workflow",
-                            String(i),
-                          );
-                        }}
-                        onDragEnd={() => {
-                          dragging.current = null;
-                          setDragOver(null);
-                        }}
-                        onKeyDown={(event) => {
-                          if (
-                            event.altKey &&
-                            ["ArrowUp", "ArrowDown"].includes(event.key)
-                          ) {
-                            event.preventDefault();
-                            moveStep(i, i + (event.key === "ArrowUp" ? -1 : 1));
-                          }
-                        }}
-                      >
-                        <GripVertical size={16} />
-                      </button>
                       <span className={styles.number}>
                         {String(i + 1).padStart(2, "0")}
                       </span>
@@ -516,7 +496,6 @@ export function WorkflowGuide({
                             })}
                             disabled={draft.steps.length === 1}
                             onClick={() => {
-                              stepKeys.current.splice(i, 1);
                               update({
                                 ...draft,
                                 steps: draft.steps.filter((_, j) => j !== i),
@@ -536,7 +515,8 @@ export function WorkflowGuide({
                         </div>
                       </details>
                     </div>
-                    <div className={styles.stepBody}>
+                  </section>},
+                  {id: `${id}/text`, label: `Step ${i + 1} text`, content: <>
                       <WorkflowRichText
                         value={step.instruction}
                         label={ui("Step {value1} instructions", {
@@ -547,61 +527,20 @@ export function WorkflowGuide({
                           changeStep(i, { instruction })
                         }
                       />
-                      {image ? (
-                        <figure>
-                          <img
-                            src={image}
-                            alt={ui("Source for {value1}", {
-                              value1: step.title,
-                            })}
-                            draggable={false}
-                          />
-                          <button
-                            onClick={() =>
-                              update({
-                                ...draft,
-                                steps: draft.steps.map((s, j) =>
-                                  j === i ? { ...s, includeImage: false } : s,
-                                ),
-                              })
-                            }
-                          >
-                            <ImageOff size={14} />
-                            Remove screenshot
-                          </button>
-                        </figure>
-                      ) : source ? (
-                        <ScreenshotReview
-                          key={`${step.sourceStage}:${source.dataUrl}`}
-                          source={source}
-                          title={step.title}
-                          include={() => {
-                            update({
-                              ...draft,
-                              steps: draft.steps.map((s, j) =>
-                                j === i
-                                  ? {
-                                      ...s,
-                                      includeImage: true,
-                                      imageReview: {
-                                        frameId: source.frameId,
-                                        timestamp: source.timestamp,
-                                      },
-                                    }
-                                  : s,
-                              ),
-                            });
-                          }}
-                        />
-                      ) : (
-                        <p className={styles.muted}>
-                          {stale
-                            ? ui(
-                                "Source changed. Regenerate this SOP to review its screenshots.",
-                              )
-                            : ui("No captured screenshot for this step.")}
-                        </p>
-                      )}
+                  </>},
+                  {id: `${id}/image`, label: `Step ${i + 1} image`, content: (
+                    <GuideStepScreenshot
+                      step={step}
+                      workflow={workflow}
+                      sourceStage={sourceStage}
+                      stale={stale}
+                      load={platform.loadScreenshot}
+                      loadSource={loadScreenshot ?? platform.loadSourceScreenshot}
+                      loadStageSource={platform.loadSourceScreenshot}
+                      onChange={(patch) => changeStep(i, patch)}
+                    />
+                  )},
+                  {id: `${id}/result`, label: `Step ${i + 1} result`, content:
                       <div className={styles.result}>
                         <span>Expected result</span>
                         <InlineText
@@ -615,16 +554,17 @@ export function WorkflowGuide({
                           }
                         />
                       </div>
-                    </div>
-                  </section>
-                );
-              })}
-            </div>
+                  },
+                ];
+              }),
+              {id: "exceptions", label: "Exceptions", content: lines("Exceptions", "exceptions", "Add exceptions…")},
+              {id: "completion", label: "Check your result", content: lines("Check your result", "completion", "Add a completion check…")},
+              {id: "questions", label: "Still to confirm", content: lines("Still to confirm", "questions", "Add a question…")},
+            ]} />
             {draft.steps.length < 40 && (
               <button
                 className={styles.addStep}
                 onClick={() => {
-                  stepKeys.current.push(crypto.randomUUID());
                   update({
                     ...draft,
                     steps: [
@@ -632,6 +572,7 @@ export function WorkflowGuide({
                       {
                         title: ui("New step"),
                         instruction: "",
+                        blockId: crypto.randomUUID(),
                         expectedResult: "",
                         sourceStage: null,
                         includeImage: false,
@@ -650,17 +591,6 @@ export function WorkflowGuide({
                 <Plus size={15} />
                 Add step
               </button>
-            )}
-            {lines("Exceptions", "exceptions", "No exceptions confirmed yet.")}
-            {lines(
-              "Check your result",
-              "completion",
-              "Add a check that confirms the workflow is complete.",
-            )}
-            {lines(
-              "Still to confirm",
-              "questions",
-              "No open questions in this draft.",
             )}
           </SopDocument>
         </div>
@@ -686,7 +616,7 @@ export function WorkflowGuide({
             disabled={Boolean(stale)}
             onChange={(e) => setImages(e.target.checked)}
           />
-          Include screenshots I have reviewed
+          Include images
         </label>
         <small>
           Screenshots can contain customer information. Only the selected guide
@@ -703,7 +633,7 @@ export function WorkflowGuide({
             try {
               if (
                 await platform.export(
-                  guideHtml(draft, workflow, images),
+                  await exportGuideHtml(draft, workflow, images, loadScreenshot ?? platform.loadSourceScreenshot),
                   draft.title,
                 )
               )
@@ -725,54 +655,195 @@ export function WorkflowGuide({
   );
 }
 
-function ScreenshotReview({
-  source,
-  title,
-  include,
-}: {
-  source: NonNullable<ReturnType<typeof guideSourceImage>>;
-  title: string;
-  include: () => void;
+function GuideStepScreenshot({ step, workflow, sourceStage, stale, load, loadSource, loadStageSource, onChange }: {
+  step: Guide["steps"][number];
+  workflow: WorkflowMap;
+  sourceStage: number | null;
+  stale: boolean;
+  load?: NonNullable<WorkflowsPlatform["guides"]>["loadScreenshot"];
+  loadSource?: WorkflowsPlatform["loadWorkflowScreenshot"];
+  loadStageSource?: NonNullable<WorkflowsPlatform["guides"]>["loadSourceScreenshot"];
+  onChange: (patch: Partial<Guide["steps"][number]>) => void;
 }) {
   const ui = useGT();
-  const [open, setOpen] = useState(false);
-  const [loaded, setLoaded] = useState(false);
-  const [failed, setFailed] = useState(false);
-  return (
-    <div className={styles.imageReview}>
-      <div className={styles.imageReviewHeader}>
-        <span>Saved screenshot available</span>
-        <button aria-expanded={open} onClick={() => setOpen(!open)}>
-          {open ? ui("Hide screenshot") : ui("Review screenshot")}
+  const [picking, setPicking] = useState(false);
+  const action = useRef<HTMLElement>(null);
+  const choose = useRef<HTMLButtonElement>(null);
+  const undo = useRef<HTMLButtonElement>(null);
+  const sources = stale ? [] : guideSourceImages(workflow, sourceStage);
+  const stage = !stale && sourceStage !== null ? workflow.stages[sourceStage] : undefined;
+  const image = stage && guideStepIncludesImage(step)
+    ? guideScreenshot(workflow, sourceStage, step.imageReview)
+    : null;
+  const focusActions = () => requestAnimationFrame(() => (action.current ?? choose.current ?? undo.current)?.focus());
+  const closePicker = () => {
+    setPicking(false);
+    focusActions();
+  };
+  const actions = (
+    <details
+      className={styles.screenshotActions}
+      data-screenshot-actions
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !event.currentTarget.open) return;
+        event.stopPropagation();
+        event.currentTarget.open = false;
+        action.current?.focus();
+      }}
+    >
+      <summary ref={action} aria-label={ui("Screenshot actions for {value1}", { value1: step.title })} title={ui("Screenshot actions")}>
+        <MoreHorizontal size={18} aria-hidden="true" />
+      </summary>
+      <div className={styles.stepTools}>
+        {sources.length > 1 && <button type="button" onClick={() => setPicking(true)}>
+          <ImagePlus size={14} aria-hidden="true" />
+          {ui("Replace screenshot")}
+        </button>}
+        <button type="button" onClick={() => {
+          onChange({ includeImage: false, imageExcluded: true });
+          requestAnimationFrame(() => undo.current?.focus());
+        }}>
+          <ImageOff size={14} aria-hidden="true" />
+          {ui("Remove from SOP")}
         </button>
       </div>
-      {open && (
-        <>
-          <img
-            src={source.dataUrl}
-            alt={ui("Review source for {value1}", { value1: title })}
-            draggable={false}
-            onLoad={() => {
-              setLoaded(true);
-              setFailed(false);
-            }}
-            onError={() => {
-              setFailed(true);
-              setLoaded(false);
-            }}
-          />
-          <div className={styles.imageReviewHeader}>
-            <span>
-              {failed
-                ? ui("This screenshot could not be loaded.")
-                : ui("Does this image show the step clearly?")}
-            </span>
-            <button disabled={!loaded || failed} onClick={include}>
-              Include screenshot
-            </button>
-          </div>
-        </>
-      )}
+    </details>
+  );
+
+  if (picking && sources.length) return (
+    <ScreenshotReview
+      key={sources.map(source => `${source.frameId}:${source.timestamp}`).join(",")}
+      sources={sources}
+      selected={step.imageReview}
+      title={step.title}
+      load={load}
+      loadSource={loadSource}
+      close={closePicker}
+      include={(source) => {
+        onChange({
+          includeImage: true,
+          imageExcluded: false,
+          imageReview: { frameId: source.frameId, timestamp: source.timestamp },
+        });
+        closePicker();
+      }}
+    />
+  );
+  if (step.imageExcluded && stage) return (
+    <div className={styles.screenshotStatus}>
+      <span role="status">{ui("Screenshot removed")}</span>
+      <button type="button" ref={undo} onClick={() => {
+        onChange({ includeImage: true, imageExcluded: false });
+        focusActions();
+      }}>{ui("Undo")}</button>
+    </div>
+  );
+  if (image) return (
+    <div className={styles.screenshotFigure}>
+      <SopScreenshot
+        load={load}
+        frameId={image.frameId}
+        src={image.dataUrl}
+        source={image}
+        loadSource={loadSource}
+        alt={ui("Source for {value1}", { value1: step.title })}
+        draggable={false}
+      />
+      {actions}
+    </div>
+  );
+  if (sources.length) return (
+    <div className={styles.screenshotStatus}>
+      <button type="button" ref={choose} onClick={() => setPicking(true)}>
+        <ImagePlus size={14} aria-hidden="true" />
+        {ui("Choose screenshot")}
+      </button>
+    </div>
+  );
+  if (stage && !step.imageReview) return (
+    <SourceSopScreenshot stage={stage} load={loadStageSource} title={step.title} actions={actions} />
+  );
+  return <p className={styles.muted}>{stale
+    ? ui("Reconnect this step’s screenshot source above.")
+    : ui("No captured screenshot for this step.")}</p>;
+}
+
+function ScreenshotReview({
+  sources,
+  selected,
+  close,
+  title,
+  include,
+  load,
+  loadSource,
+}: {
+  load?: NonNullable<WorkflowsPlatform["guides"]>["loadScreenshot"];
+  loadSource?: WorkflowsPlatform["loadWorkflowScreenshot"];
+  sources: ReturnType<typeof guideSourceImages>;
+  selected?: Guide["steps"][number]["imageReview"];
+  close: () => void;
+  title: string;
+  include: (source: ReturnType<typeof guideSourceImages>[number]) => void;
+}) {
+  const ui = useGT();
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => closeButton.current?.focus(), []);
+  const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [index, setIndex] = useState(() => Math.max(0, sources.findIndex(source => selected
+    ? source.frameId === selected.frameId && source.timestamp === selected.timestamp
+    : source.visualVerified)));
+  const source = sources[index];
+  function choose(next: number) {
+    setLoaded(false);
+    setFailed(false);
+    setIndex(next);
+  }
+  return (
+    <div className={styles.imageReview} onKeyDown={(event) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      close();
+    }}>
+      <div className={styles.imageReviewHeader}>
+        <span>{ui("Choose screenshot")}</span>
+        <button type="button" ref={closeButton} aria-label={ui("Close screenshot picker")} onClick={close}>
+          <X size={16} aria-hidden="true" />
+        </button>
+      </div>
+      {sources.length > 1 && <div className={styles.imageReviewHeader}>
+        <button aria-label={ui("Previous screenshot")} disabled={index === 0} onClick={() => choose(index - 1)}>Previous</button>
+        <span>{ui("Screenshot {value1} of {value2}", { value1: index + 1, value2: sources.length })}</span>
+        <button aria-label={ui("Next screenshot")} disabled={index === sources.length - 1} onClick={() => choose(index + 1)}>Next</button>
+      </div>}
+      <SopScreenshot
+        load={load}
+        frameId={source.frameId}
+        key={`${source.frameId}:${source.timestamp}`}
+        src={source.dataUrl}
+        source={source}
+        loadSource={loadSource}
+        alt={ui("Review source for {value1}", { value1: title })}
+        draggable={false}
+        onLoad={() => {
+          setLoaded(true);
+          setFailed(false);
+        }}
+        onError={() => {
+          setFailed(true);
+          setLoaded(false);
+        }}
+      />
+      <div className={styles.imageReviewHeader}>
+        <span>
+          {failed
+            ? ui("This screenshot could not be loaded.")
+            : ""}
+        </span>
+        <button disabled={!loaded || failed} onClick={() => include(source)}>
+          Use screenshot
+        </button>
+      </div>
     </div>
   );
 }

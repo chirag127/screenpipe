@@ -23,12 +23,24 @@ pub const BRAND_CONTEXT_MENU_OPEN_SETTINGS: usize = 2;
 /// report — either because it is a status cell rather than a button, or because
 /// the overlay handles it itself and the app has no business hearing about it.
 pub fn action_for(state: &OverlayState, control: Control) -> Option<String> {
+    if state.simplified_ui {
+        match control {
+            Control::Pill | Control::Brand => return Some("open_starred_sessions".into()),
+            Control::Search
+            | Control::Chat
+            | Control::Timeline
+            | Control::Settings
+            | Control::TranscriptOpenNote => return None,
+            _ => {}
+        }
+    }
     let fixed = match control {
         // Clicking the resting chip opens the timeline: the dock owns the other
         // destinations, but at rest the pill needs one obvious thing to do.
         Control::Pill | Control::Brand | Control::Timeline => "open_timeline",
         Control::Search => "open_search",
         Control::Chat => "open_chat",
+        Control::Star => "open_starred_sessions",
         Control::Settings => return None,
         Control::RestartRecording => "restart_recording",
         Control::DismissIncident => "dismiss_incident",
@@ -112,6 +124,10 @@ mod tests {
         let s = OverlayState::default();
         assert_eq!(action_for(&s, Control::Search).unwrap(), "open_search");
         assert_eq!(action_for(&s, Control::Chat).unwrap(), "open_chat");
+        assert_eq!(
+            action_for(&s, Control::Star).unwrap(),
+            "open_starred_sessions"
+        );
         assert_eq!(action_for(&s, Control::Timeline).unwrap(), "open_timeline");
         assert_eq!(action_for(&s, Control::Pill).unwrap(), "open_timeline");
         assert_eq!(action_for(&s, Control::Brand).unwrap(), "open_timeline");
@@ -203,5 +219,36 @@ mod tests {
             let json = serde_json::to_string(&anchor).unwrap();
             assert_eq!(json.trim_matches('"'), anchor_slug(anchor));
         }
+    }
+}
+
+#[cfg(test)]
+mod simplified_tests {
+    use super::*;
+    #[test]
+    fn simplified_reminder_only_opens_starring() {
+        let state = OverlayState {
+            simplified_ui: true,
+            ..Default::default()
+        };
+        for control in [Control::Pill, Control::Brand, Control::Star] {
+            assert_eq!(
+                action_for(&state, control).as_deref(),
+                Some("open_starred_sessions")
+            );
+        }
+        for control in [
+            Control::Search,
+            Control::Chat,
+            Control::Timeline,
+            Control::Settings,
+            Control::TranscriptOpenNote,
+        ] {
+            assert_eq!(action_for(&state, control), None);
+        }
+        assert_eq!(
+            action_for(&state, Control::RestartRecording).as_deref(),
+            Some("restart_recording")
+        );
     }
 }

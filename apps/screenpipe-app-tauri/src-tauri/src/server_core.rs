@@ -352,6 +352,7 @@ impl ServerCore {
         workflow_catalog_dir: Option<std::path::PathBuf>,
         runtime_lifetime: tokio::sync::oneshot::Sender<()>,
     ) -> Result<Self, String> {
+        screenpipe_engine::meeting_watcher::set_capture_stopped(true);
         screenpipe_core::health_diagnostics::begin_startup(&config.data_dir);
         screenpipe_core::health_diagnostics::configure_media_required(
             !config.disable_audio
@@ -396,6 +397,19 @@ impl ServerCore {
             message
         })?;
 
+        // Recovery and fresh hybrid initialization happen before the database
+        // opens, and fresh initialization can take minutes on slower devices.
+        crate::health::set_boot_phase(
+            "migrating_database",
+            Some("updating database — this may take several minutes on large installs"),
+        );
+
+        screenpipe_db::storage::recover_interrupted_compaction(
+            &local_data_dir,
+            config.db_config.clone(),
+        )
+        .await
+        .map_err(|error| format!("Failed to restore storage after compaction: {error}"))?;
         screenpipe_db::storage::recover_interrupted_migration(
             &local_data_dir,
             config.db_config.clone(),
@@ -407,15 +421,14 @@ impl ServerCore {
         // A crash during repair may leave the committed WAL archived separately
         // from the main file. Reconcile the swap before ordinary DB diagnosis.
         let startup_guard = prepare_database_startup(&local_data_dir).await?;
+        // Fresh startup may have published a new physical index. Recovery must
+        // follow that generation before any recording is admitted.
+        crate::db_relaunch::set_active_database(&local_data_dir);
         let db_path =
             screenpipe_db::storage::resolve_database_path(&local_data_dir.join("db.sqlite"))
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()
                 .into_owned();
-        crate::health::set_boot_phase(
-            "migrating_database",
-            Some("updating database — this may take several minutes on large installs"),
-        );
 
         // DB init with bounded retry on lock contention.
         //
@@ -435,7 +448,7 @@ impl ServerCore {
         // immediately — retrying would just delay the user-visible error.
         const DB_LOCK_RETRY_DELAYS_SECS: &[u64] = &[0, 2, 5];
         let db = {
-            let mut last_err: Option<String> = None;
+            let mut first_err: Option<String> = None;
             let mut built = None;
             for (attempt_idx, delay) in DB_LOCK_RETRY_DELAYS_SECS.iter().enumerate() {
                 if *delay > 0 {
@@ -453,7 +466,10 @@ impl ServerCore {
                         break;
                     }
                     Err(e) => {
-                        let s = e.to_string();
+                        let s = format!(
+                            "operation=database_manager_init; {}",
+                            screenpipe_db::database_error_diagnostic(&e)
+                        );
                         let is_lock =
                             s.contains("database is locked") || s.contains("database is busy");
                         if is_lock && attempt_idx + 1 < DB_LOCK_RETRY_DELAYS_SECS.len() {
@@ -464,21 +480,20 @@ impl ServerCore {
                                 DB_LOCK_RETRY_DELAYS_SECS.len(),
                                 e
                             );
-                            last_err = Some(s);
+                            first_err.get_or_insert(s);
                             continue;
                         }
                         // Final failure — either non-lock error or exhausted retries
                         let msg = if is_lock {
                             format!(
-                                "Database is locked by another process (likely Spotlight, \
-                                 Time Machine, antivirus, or iCloud/OneDrive sync). After \
-                                 {} attempts the lock did not clear. Close backup/sync tools \
-                                 and relaunch. Underlying error: {}",
+                                "Database remained busy after {} startup attempts. The lock \
+                                 owner is unknown; recording recovery will retry. First \
+                                 retained failure: {}",
                                 DB_LOCK_RETRY_DELAYS_SECS.len(),
-                                e
+                                first_err.as_deref().unwrap_or(&s)
                             )
                         } else {
-                            format!("Failed to initialize database: {}", e)
+                            format!("Failed to initialize database: {s}")
                         };
                         crate::health::set_boot_error(&msg);
                         return Err(msg);
@@ -491,7 +506,7 @@ impl ServerCore {
                     // All attempts returned lock errors and we exhausted the loop.
                     // The branch above handles the last-attempt case, but defensively
                     // handle the case where the loop exited without a match.
-                    let e = last_err.unwrap_or_else(|| "unknown error".to_string());
+                    let e = first_err.unwrap_or_else(|| "unknown error".to_string());
                     let msg = format!(
                         "Database is locked — exhausted all {} retry attempts. {}",
                         DB_LOCK_RETRY_DELAYS_SECS.len(),
@@ -503,6 +518,20 @@ impl ServerCore {
             }
         };
         info!("Database initialized at {}", db_path);
+        db.configure_release(&screenpipe_db::privacy_release::ReleasePolicy {
+            identity: format!(
+                "pii-release-v1:{}:{}:{:?}:{:?}:{}",
+                screenpipe_redact::release_model_identity(),
+                config.pii_backend,
+                config.pii_redaction_labels,
+                config.pii_redaction_columns,
+                config.pii_redaction_pseudonyms
+            ),
+            text: config.require_pii_completion && config.async_pii_redaction,
+            images: config.require_pii_completion && config.async_image_pii_redaction,
+        })
+        .await
+        .map_err(|e| format!("Cannot configure privacy release policy: {e}"))?;
 
         // Finish fallible database setup before sharing the owner with pipes,
         // HTTP, or background workers. A failure must close this generation.
@@ -623,7 +652,10 @@ impl ServerCore {
 
         // --- Resource + sleep monitors (long-lived) ---
         let resource_reporter = ResourceTelemetryReporter::new(config.analytics_enabled);
-        resource_reporter.start_monitoring(Duration::from_secs(30), Some(Duration::from_secs(60)));
+        resource_reporter.start_monitoring(
+            Duration::from_secs(30),
+            Some(screenpipe_engine::telemetry_reporting::RESOURCE_DIAGNOSTIC_REPORT_INTERVAL),
+        );
         start_sleep_monitor();
 
         // --- HTTP server ---
@@ -637,6 +669,10 @@ impl ServerCore {
             config.use_pii_removal,
             config.video_quality.clone(),
         );
+        let diagnostic_shutdown = resource_reporter.shutdown_handle();
+        server.diagnostic_shutdown = diagnostic_shutdown.clone();
+        server.diagnostic_report_interval =
+            screenpipe_engine::telemetry_reporting::DESKTOP_DIAGNOSTIC_REPORT_INTERVAL;
         server.workflow_catalog_dir = workflow_catalog_dir;
         server.vision_metrics = vision_metrics.clone();
         server.audio_metrics = audio_manager.metrics.clone();
@@ -1112,6 +1148,7 @@ impl ServerCore {
                     // Err means the sender dropped, which only happens when
                     // the whole ServerCore is gone — treat as shutdown.
                     let _ = shutdown_rx.wait_for(|stop| *stop).await;
+                    diagnostic_shutdown.flush().await;
                 },
             ))
             .catch_unwind()
@@ -1152,7 +1189,7 @@ impl ServerCore {
         // The single `pii_backend` config flag selects the inner
         // adapter for BOTH modalities:
         //   - "local"   → on-device ONNX models for both text and image
-        //   - "tinfoil" → confidential-compute enclave (H200) for both
+        //   - "tinfoil" → confidential-compute CPU enclave (`cpus: 8, gpus: 0`) for both
         let backend = config.pii_backend.as_str();
         let use_tinfoil = matches!(backend, "tinfoil" | "cloud" | "enclave");
 
@@ -1428,15 +1465,17 @@ impl ServerCore {
                         ..Default::default()
                     },
                 )
+                .with_release_storage(Arc::clone(&db))
                 .with_database_error_hook(redact_database_error_hook.clone())
                 .spawn_with_shutdown(redact_shutdown.clone());
             } else {
-                // Local mode: rfdetr ONNX. First-run downloads ~108 MB
-                // from huggingface.co/screenpipe/pii-image-redactor and
-                // verifies SHA-256 before landing in ~/.screenpipe/models/.
-                // The concrete model name + version are logged once it
-                // loads, so they never drift on a model bump.
+                // Local mode: V4 rfdetr_v108b + pii_role_fusion_v4 ONNX.
+                // First-run downloads ~36.8 MiB HTTP gzip from the pinned
+                // public mirror and verifies SHA-256 before atomic rename
+                // into ~/.screenpipe/models/. The concrete model name +
+                // version are logged once loaded.
                 let shutdown = redact_shutdown.clone();
+                let image_release_db = Arc::clone(&db);
                 let labels = pii_labels.clone();
                 let database_error_hook = redact_database_error_hook.clone();
                 tokio::spawn(async move {
@@ -1461,6 +1500,7 @@ impl ServerCore {
                                     ..Default::default()
                                 },
                             )
+                            .with_release_storage(image_release_db)
                             .with_database_error_hook(database_error_hook)
                             .spawn_with_shutdown(shutdown);
                         }
@@ -1585,6 +1625,44 @@ impl ServerCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fresh_storage_failure_survives_restart_and_support_redaction() {
+        let root = tempfile::tempdir().unwrap();
+        // Prevent the fresh initializer from creating its generation directory.
+        std::fs::write(root.path().join("storage"), b"not a directory").unwrap();
+        let error = match prepare_database_startup(root.path()).await {
+            Ok(_) => panic!("initialization unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(error.contains("failed to initialize new history storage"));
+        assert!(error.contains("os error"));
+        assert!(!root.path().join("storage.json").exists());
+        assert!(!root.path().join("db.sqlite").exists());
+
+        std::fs::remove_file(root.path().join("storage")).unwrap();
+        let _restarted = prepare_database_startup(root.path()).await.unwrap();
+        assert!(root.path().join("storage.json").exists());
+        for day in 1..=7 {
+            std::fs::write(
+                root.path()
+                    .join(format!("screenpipe-app.2026-10-{day:02}.log")),
+                "app restarted\n",
+            )
+            .unwrap();
+        }
+        let report =
+            crate::diagnostic_logs::collect_redacted_from_dirs(&[root.path().to_path_buf()])
+                .await
+                .unwrap();
+        assert!(report.contains("database_startup_failed"));
+        assert!(report.contains("failed to initialize new history storage"));
+        assert!(
+            report.contains(&error),
+            "support must retain the originating OS error"
+        );
+        assert!(report.contains("outcome=recording_blocked"));
+    }
 
     #[tokio::test]
     async fn failed_privacy_setup_releases_owner_and_preserves_recordings() {

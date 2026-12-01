@@ -72,7 +72,7 @@ use crate::{RedactError, RedactionOutput, Redactor};
 /// Same threshold the existing `screenpipe-engine::privacy_filter` uses.
 pub const MIN_FILTER_CHARS: usize = 8;
 
-const TINFOIL_REDACTOR_VERSION: u32 = 1;
+pub(crate) const TINFOIL_REDACTOR_VERSION: u32 = 2; // v52_multilingual_sensitive_int8 enclave text model
 const DEFAULT_ENCLAVE: &str = "pii.screenpipe.containers.tinfoil.dev";
 /// GitHub repo whose Sigstore-attested release measurement must match
 /// the running enclave (Step 2/3 of Tinfoil's verification).
@@ -221,7 +221,9 @@ impl TinfoilRedactor {
             repo,
             bearer,
             timeout: cfg.timeout.unwrap_or(DEFAULT_TIMEOUT),
-            labels: cfg.labels,
+            // Dollar amounts are handled by the local text regex pre-pass.
+            // The deployed enclave taxonomy has no such model category.
+            labels: super::model_labels(cfg.labels),
             client: RwLock::new(None),
             has_auth,
         }
@@ -339,12 +341,19 @@ pub(crate) fn strip_scheme_and_path(s: &str) -> &str {
 
 #[async_trait]
 impl Redactor for TinfoilRedactor {
+    fn provides_model_detection(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "tinfoil"
     }
 
     fn version(&self) -> u32 {
         TINFOIL_REDACTOR_VERSION
+    }
+
+    async fn redact_required(&self, text: &str) -> Result<RedactionOutput, RedactError> {
+        self.redact_one_inner(text, false).await
     }
 
     async fn redact_batch(&self, texts: &[String]) -> Result<Vec<RedactionOutput>, RedactError> {
@@ -358,7 +367,15 @@ impl Redactor for TinfoilRedactor {
 
 impl TinfoilRedactor {
     async fn redact_one(&self, text: &str) -> Result<RedactionOutput, RedactError> {
-        if text.chars().count() < MIN_FILTER_CHARS {
+        self.redact_one_inner(text, true).await
+    }
+
+    async fn redact_one_inner(
+        &self,
+        text: &str,
+        allow_shortcut: bool,
+    ) -> Result<RedactionOutput, RedactError> {
+        if allow_shortcut && text.chars().count() < MIN_FILTER_CHARS {
             return Ok(RedactionOutput {
                 input: text.to_string(),
                 redacted: text.to_string(),
@@ -428,6 +445,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dollar_amount_is_not_forwarded_to_enclave() {
+        let mut config = cfg("never.invalid");
+        config.labels = vec!["secret".into(), " Dollar_Amount ".into(), "person".into()];
+        let redactor = TinfoilRedactor::new(config);
+        assert_eq!(redactor.labels, ["secret", "person"]);
+        let mut config = cfg("never.invalid");
+        config.labels = vec!["dollar_amount".into()];
+        assert_eq!(TinfoilRedactor::new(config).labels, ["secret"]);
+        assert!(TinfoilRedactor::new(cfg("never.invalid")).labels.is_empty());
+    }
+
     #[tokio::test]
     async fn short_text_bypasses_round_trip() {
         // Bypass fires before lazy attestation, so the bogus enclave
@@ -449,6 +478,12 @@ mod tests {
             .redact("this text is long enough to trigger a request")
             .await;
         assert!(res.is_err(), "expected attestation error, got {:?}", res);
+    }
+
+    #[tokio::test]
+    async fn required_short_text_does_not_bypass_failed_model() {
+        let r = TinfoilRedactor::new(cfg("127.0.0.1.never.invalid"));
+        assert!(r.redact_required("hi").await.is_err());
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 // https://screenpipe.com
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { localFetch } from "@/lib/api";
-import { WORKFLOW_TASKS, disableWorkflowTasks, stopWorkflowJob, ensureWorkflowTask, enableWorkflowTask, loadWorkflowTaskSetup, getWorkflowJob, startWorkflowJob, saveWorkflowCorrections, saveWorkflowFeedback, saveWorkflowAnswers, loadScheduledCatalog } from "./scheduled-discovery";
+import { WORKFLOW_TASKS, latestWorkflowJob, disableWorkflowTasks, stopWorkflowJob, ensureWorkflowTask, enableWorkflowTask, loadWorkflowTaskSetup, getWorkflowJob, startWorkflowJob, saveWorkflowCorrections, saveWorkflowFeedback, saveWorkflowAnswers, loadScheduledCatalog } from "./scheduled-discovery";
 import { fixtureWorkflowAnalysis } from "@screenpipe/workflows-ui/fixture";
 vi.mock("@/lib/api", () => ({localFetch:vi.fn()}));
 vi.mock("@/lib/workflows/rollout", () => ({requireWorkflowsRollout:vi.fn(),syncWorkflowsRollout:vi.fn().mockResolvedValue(undefined)}));
@@ -142,15 +142,16 @@ describe("workflow agent workspace adapter",()=>{
     expect(await getWorkflowJob("saved:41")).toMatchObject({ status: "incomplete" });
   });
   it.each([
-    ["context_compaction", "Auto-compaction failed: 502", "could not prepare its next step"],
-    ["timeout", "execution timed out after 900s", "ran out of time"],
-    ["agent_error", "Request timed out.", "ran out of time"],
-    ["agent_error", "413 Your conversation is too long for the model's context window", "AI context limit"],
-  ])("explains %s without exposing the raw provider error", async (error_type, error_message, message) => {
+    ["context_compaction", "Auto-compaction failed: 502", "could not prepare its next step", "context_compaction"],
+    ["timeout", "execution timed out after 900s", "ran out of time", "timeout"],
+    ["agent_error", "Request timed out.", "ran out of time", "timeout"],
+    ["agent_error", "413 Your conversation is too long for the model's context window", "AI context limit", "context_length_exceeded"],
+    ["workflow_allowance_paused", "quota hit", "paused to preserve AI allowance", "allowance_paused"],
+    ["workflow_business_required", "free plan", "requires Business", "business_required"],
+  ])("explains %s without exposing the raw provider error and attaches enumerated errorCode", async (error_type, error_message, message, expectedCode) => {
     executions["workflow-discover"] = { id: 42, status: "failed", started_at: end, error_type, error_message };
     const result = await getWorkflowJob("failed:42");
-    expect(result).toMatchObject({ status: "failed", message: expect.stringContaining(message) });
-    expect(result.message).toContain("Try again to continue");
+    expect(result).toMatchObject({ status: "failed", errorCode: expectedCode, message: expect.stringContaining(message) });
     expect(result.message).not.toContain(error_message);
   });
   it("saves only human corrections, never a stale full catalog",async()=>{
@@ -173,6 +174,11 @@ describe("workflow agent workspace adapter",()=>{
 
 
 describe("catalog request lifecycle", () => {
+  it("preserves an HTTP startup failure even when the response has no JSON", async () => {
+    fetchMock.mockResolvedValueOnce(new Response("Service unavailable", { status: 503 }));
+    await expect(loadScheduledCatalog()).rejects.toMatchObject({ status: 503 });
+  });
+
   it("bounds stalled requests and classifies timeouts for reconnect", async () => {
     vi.useFakeTimers();
     try {
@@ -275,3 +281,11 @@ it("bounds stalled schedule reads so the UI can retry", async () => {
    fetchMock.mockResolvedValueOnce(response({ error: "Workflow changed" }, 409));
    await expect(saveWorkflowAnswers(workflow, "Another answer")).rejects.toMatchObject({ status: 409 });
  });
+
+it("polls each role once without reloading the completed catalog", async () => {
+  ws.cycle.status = "complete";
+  executions["workflow-review"] = { id: 25, status: "completed", started_at: end };
+  expect(await latestWorkflowJob()).toMatchObject({ status: "complete" });
+  expect(fetchMock.mock.calls.filter(([path]) => String(path).includes("/executions?"))).toHaveLength(4);
+  expect(fetchMock.mock.calls.some(([path]) => path === "/workflows/catalog")).toBe(false);
+});

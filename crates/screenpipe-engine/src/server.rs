@@ -13,6 +13,10 @@ use screenpipe_audio::audio_manager::AudioManager;
 use screenpipe_core::sync::SyncServiceHandle;
 use tracing::{debug, error, info};
 
+use crate::telemetry_reporting::{
+    DiagnosticShutdown, HealthReportSchedule, CLI_DIAGNOSTIC_REPORT_INTERVAL,
+};
+
 use crate::{
     analytics,
     history_access::HistoryAccessPolicy,
@@ -175,6 +179,8 @@ pub struct AppState {
     pub ws_connection_count: Arc<AtomicUsize>,
     /// LRU cache for search results (10x faster for repeated queries)
     pub search_cache: SearchCache,
+    pub starred_session_writes: tokio::sync::Mutex<()>,
+    pub starred_revision: std::sync::atomic::AtomicU64,
     /// Fail-fast admission for uncached `/search` requests. Cache hits bypass
     /// this gate; misses return 503 when the pool-derived budget is occupied.
     pub search_query_semaphore: Arc<tokio::sync::Semaphore>,
@@ -251,6 +257,8 @@ pub struct AppState {
 }
 
 pub struct SCServer {
+    pub diagnostic_shutdown: Arc<DiagnosticShutdown>,
+    pub diagnostic_report_interval: Duration,
     /// Exact catalog directory supplied by the desktop owner; never inferred from another app.
     pub workflow_catalog_dir: Option<PathBuf>,
     db: Arc<DatabaseManager>,
@@ -386,6 +394,8 @@ impl SCServer {
     ) -> Self {
         let audio_metrics = audio_manager.metrics.clone();
         SCServer {
+            diagnostic_shutdown: Arc::default(),
+            diagnostic_report_interval: CLI_DIAGNOSTIC_REPORT_INTERVAL,
             workflow_catalog_dir: None,
             db,
             history_access: HistoryAccessPolicy::unrestricted(),
@@ -608,8 +618,14 @@ impl SCServer {
     }
 
     async fn create_router_inner(&self) -> Router {
+        let protected_db = self
+            .db
+            .protected_reads()
+            .await
+            .expect("privacy read adapter must initialize before API admission");
         let api_request_count = Arc::new(AtomicUsize::new(0));
         let analytics_enabled = analytics::is_enabled();
+        let mut telemetry_tasks = crate::telemetry_tasks::TelemetryTasks::default();
         let api_usage_counter = analytics_enabled.then(|| api_request_count.clone());
 
         // Recording-coverage sampler: accumulates working-time-vs-healthy-capture
@@ -644,24 +660,40 @@ impl SCServer {
                 }
             });
 
-            // Spawn periodic vision pipeline metrics reporter (every 60 seconds)
+            // Check failures every minute; use the owner-selected healthy cadence.
             let metrics_for_posthog = self.vision_metrics.clone();
-            tokio::spawn(async move {
+            let shutdown = self.diagnostic_shutdown.clone();
+            let report_interval = self.diagnostic_report_interval;
+            telemetry_tasks.spawn(self.diagnostic_shutdown.track(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(60));
+                let started = std::time::Instant::now();
+                let mut reports = HealthReportSchedule::new(report_interval);
                 loop {
-                    interval.tick().await;
+                    let stopping = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => true,
+                        _ = interval.tick() => false,
+                    };
                     let snap = metrics_for_posthog.snapshot();
                     // Only report if the pipeline has captured any frames
-                    if snap.frames_captured > 0 {
+                    if snap.frames_captured > 0
+                        && (stopping
+                            || reports.should_report(
+                                started.elapsed(),
+                                [snap.frames_dropped, snap.pipeline_stall_count],
+                            ))
+                    {
                         // Recording-coverage reliability metric: what % of the
                         // user's working time had healthy capture. Sampled
                         // independently (5s sampler); snapshotted here so the
                         // fleet sees coverage alongside raw pipeline counters.
                         let cov = crate::recording_coverage::coverage_snapshot();
-                        analytics::capture_event_nonblocking(
+                        analytics::capture_diagnostic(
                             "vision_pipeline_health",
                             json!({
                                 "uptime_secs": snap.uptime_secs,
+                                "telemetry_report_interval_secs": report_interval.as_secs(),
+                                "shutdown_report": stopping,
                                 "frames_captured": snap.frames_captured,
                                 "frames_skipped": snap.frames_skipped,
                                 "ocr_completed": snap.ocr_completed,
@@ -693,31 +725,59 @@ impl SCServer {
                                 "recording_active_paused_secs": cov.active_paused_secs,
                                 "recording_idle_secs": cov.idle_secs,
                             }),
-                        );
+                            stopping,
+                        )
+                        .await;
+                    }
+                    if stopping {
+                        break;
                     }
                 }
-            });
+            }));
 
-            // Spawn periodic audio pipeline metrics reporter (every 60 seconds)
+            // Keep minute-level failure/device checks without sending healthy polls.
             let audio_metrics_for_posthog = self.audio_metrics.clone();
             let audio_manager_for_posthog = self.audio_manager.clone();
-            tokio::spawn(async move {
+            let shutdown = self.diagnostic_shutdown.clone();
+            telemetry_tasks.spawn(self.diagnostic_shutdown.track(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(60));
+                let started = std::time::Instant::now();
+                let mut reports = HealthReportSchedule::new(report_interval);
                 loop {
-                    interval.tick().await;
+                    let stopping = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => true,
+                        _ = interval.tick() => false,
+                    };
                     let snap = audio_metrics_for_posthog.snapshot();
                     // Only report if the pipeline has processed any chunks
                     if snap.chunks_sent > 0 || snap.vad_rejected > 0 {
-                        let devices: Vec<String> = audio_manager_for_posthog
+                        let mut devices: Vec<String> = audio_manager_for_posthog
                             .current_devices()
                             .iter()
                             .map(|d| d.to_string())
                             .collect();
+                        devices.sort_unstable();
                         let device_count = devices.len();
-                        analytics::capture_event_nonblocking(
+                        let failure_counts = [
+                            snap.chunks_channel_full,
+                            snap.stream_timeouts,
+                            snap.chunks_lagged,
+                            snap.process_errors,
+                            snap.transcription_errors,
+                        ];
+                        if !stopping
+                            && !reports
+                                .should_report(started.elapsed(), (failure_counts, devices.clone()))
+                        {
+                            continue;
+                        }
+                        analytics::capture_diagnostic(
                             "audio_pipeline_health",
                             json!({
                                 "uptime_secs": snap.uptime_secs,
+                                "telemetry_report_interval_secs": report_interval.as_secs(),
+                                "shutdown_report": stopping,
                                 "chunks_sent": snap.chunks_sent,
                                 "chunks_received": snap.chunks_received,
                                 "chunks_channel_full": snap.chunks_channel_full,
@@ -744,10 +804,15 @@ impl SCServer {
                                 "audio_devices": devices,
                                 "audio_device_count": device_count,
                             }),
-                        );
+                            stopping,
+                        )
+                        .await;
+                    }
+                    if stopping {
+                        break;
                     }
                 }
-            });
+            }));
 
             // Permanent subscriber that forwards allowlisted piggyback telemetry
             // (meeting summaries + mic capture health) from the in-process events
@@ -761,11 +826,14 @@ impl SCServer {
         // within seconds. This avoids blocking server start for 40+ seconds on large DBs.
         // WS clients that connect before warm completes will see frames without audio
         // initially, then audio appears as the cache populates.
-        let hot_frame_cache = self
-            .hot_frame_cache
-            .clone()
-            .unwrap_or_else(|| Arc::new(HotFrameCache::new()));
-        if self.timeline_disabled {
+        let hot_frame_cache = if protected_db.protected_reads_enabled() {
+            None
+        } else {
+            self.hot_frame_cache.clone()
+        }
+        /* protected history never consumes the raw capture cache */
+        .unwrap_or_else(|| Arc::new(HotFrameCache::new()));
+        if self.timeline_disabled || protected_db.protected_reads_enabled() {
             // Skip the potentially expensive warm-up but mark it resolved so
             // requests for saved history immediately use database backfill.
             hot_frame_cache.skip_warmup();
@@ -779,7 +847,7 @@ impl SCServer {
         }
 
         let app_state = Arc::new(AppState {
-            db: self.db.clone(),
+            db: protected_db.clone(),
             history_access: self.history_access.clone(),
             audio_manager: self.audio_manager.clone(),
             app_start_time: Utc::now(),
@@ -788,7 +856,7 @@ impl SCServer {
             audio_disabled: self.audio_disabled,
             frame_cache: match FrameCache::new(
                 self.screenpipe_dir.clone().join("data"),
-                self.db.clone(),
+                protected_db.clone(),
             )
             .await
             {
@@ -812,6 +880,8 @@ impl SCServer {
             // Search cache: short-lived and byte-bounded. Search payloads can
             // contain large OCR/audio text blobs, so an entry-count capacity
             // still allowed hundreds of MB of typed + serialized responses.
+            starred_session_writes: tokio::sync::Mutex::new(()),
+            starred_revision: std::sync::atomic::AtomicU64::new(0),
             search_cache: MokaCache::builder()
                 .weigher(|_key: &u64, value: &Arc<SearchCacheEntry>| value.weight())
                 .max_capacity(SEARCH_CACHE_MAX_BYTES)
@@ -1023,6 +1093,8 @@ impl SCServer {
                 "/workflows/corrections",
                 crate::routes::workflow_catalog::correct,
             )
+            .get("/starred-sessions", crate::routes::starred::list)
+            .post("/starred-sessions", crate::routes::starred::save)
             .get("/workflows", crate::routes::workflows::list_workflows)
             .get("/workflows/:id", crate::routes::workflows::get_workflow)
             .get("/activity-summary", get_activity_summary)
@@ -1098,7 +1170,21 @@ impl SCServer {
 
         // Build the main router with all routes
         let router = Router::new()
+            .route(
+                "/privacy/status",
+                get(crate::routes::privacy_release::status),
+            )
+            .route(
+                "/privacy/ready/:kind",
+                get(crate::routes::privacy_release::ready_page),
+            )
             .merge(server.into_router())
+            // Read-only reuse of local chat discovery; inherits API auth and
+            // vault/pipe permissions. No cross-chat dispatch is exposed.
+            .route(
+                "/chats/search",
+                axum::routing::post(crate::agent_chats::search_handler),
+            )
             // Agent self-improvement lives behind one validated local API so
             // native Pi and ACP share profile safety, prompt rendering, skill
             // provenance, optimistic concurrency, and bundled protection.
@@ -1128,6 +1214,10 @@ impl SCServer {
             .route(
                 "/internal/telemetry/mcp-value",
                 axum::routing::post(crate::routes::internal_telemetry::record_mcp_value),
+            )
+            .route(
+                "/internal/telemetry/mcp-call",
+                axum::routing::post(crate::routes::internal_telemetry::record_mcp_call),
             )
             .route(
                 "/outputs/targets",
@@ -1530,8 +1620,12 @@ impl SCServer {
                 }),
             )
             .layer(Extension(crate::routes::workflows::WorkflowCatalogSource(self.workflow_catalog_dir.clone())))
+            // Router clones keep this generation alive; the last drop cancels
+            // its reporters, including on failed startup or server restart.
+            .layer(Extension(Arc::new(telemetry_tasks)))
             .with_state(app_state.clone())
             .layer(axum::middleware::from_fn(crate::search_only::history_only))
+            .layer(axum::middleware::from_fn_with_state(app_state.clone(),crate::routes::privacy_release::release_middleware))
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
                 crate::routes::search::storage_snapshot_middleware,
@@ -1936,8 +2030,9 @@ mod tests {
     }
 
     #[test]
-    fn frame_routes_are_not_api_auth_exempt() {
+    fn chat_and_frame_routes_are_not_api_auth_exempt() {
         for path in [
+            "/chats/search",
             "/frames/123",
             "/frames/123/thumbnail",
             "/frames/123/text",

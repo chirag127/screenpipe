@@ -8,6 +8,7 @@
 
 import { screenpipeWebUrl, PROD_WEB_BASE } from "@/lib/web-url";
 import { homeDir, configDir, join, dirname } from "@tauri-apps/api/path";
+import { platform } from "@tauri-apps/plugin-os";
 import {
   readTextFile,
   writeFile,
@@ -32,8 +33,10 @@ import {
 
 import { isGrokBotDetected, grokBotConnection } from "@/lib/grokbot-connection";
 
+import JSON5 from "json5";
 import { parse, modify, applyEdits, type ParseError } from "jsonc-parser";
 import { parse as parseToml } from "smol-toml";
+import { isMap, isScalar, parseDocument } from "yaml";
 
 type McpCommand = { command: string; args: string[]; env?: Record<string, string> };
 
@@ -50,6 +53,10 @@ const CONNECT_ALL_TOOL_IDS = [
   "runner",
   "windsurf",
   "vscode",
+  "opencode",
+  "antigravity",
+  "cline",
+  "kiro",
   "grokbot",
 ] as const;
 export type ConnectAllToolId = (typeof CONNECT_ALL_TOOL_IDS)[number];
@@ -69,6 +76,10 @@ export const CONNECT_ALL_TOOL_NAMES: Record<ConnectAllToolId, string> = {
   // side of the OTA update recognize it.
   windsurf: "Windsurf (Devin Desktop)",
   vscode: "VS Code",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+  cline: "Cline (VS Code)",
+  kiro: "Kiro IDE",
 };
 
 // Skills support per tool lives in the disconnect-all component's
@@ -99,6 +110,15 @@ export async function detectAiTools(): Promise<ConnectAllToolId[]> {
     ["runner", async () => exists(await join(home, ".runner"))],
     ["windsurf", async () => exists(await join(home, ".codeium", "windsurf"))],
     ["vscode", async () => exists(await dirname(await getVscodeMcpConfigPath()))],
+    ["opencode", async () =>
+      (await exists(await getOpencodeConfigDir())) ||
+      (await exists(await join(home, ".opencode", "bin", "opencode"))) ||
+      (await exists(await join(home, ".opencode", "bin", "opencode.exe")))],
+    ["antigravity", async () =>
+      (await exists(await join(home, ".gemini", "antigravity"))) ||
+      (await exists(await getLocalJsonMcpConfigPath("antigravity")))],
+    ["cline", async () => exists(await dirname(await dirname(await getLocalJsonMcpConfigPath("cline"))))],
+    ["kiro", async () => (await exists(await join(home, ".kiro", "settings"))) || (await exists(await join(await configDir(), "Kiro", "User")))],
     // Connect all finishes the local integrations before a cloud request.
     ["grokbot", isGrokBotDetected],
   ];
@@ -141,13 +161,29 @@ async function resolveLocalApiKeyForMcp(): Promise<string | undefined> {
 }
 
 /**
+ * `bun` arguments that start screenpipe-mcp. On Windows, plain `bun x` runs the
+ * package in a second process, and that process opens its own visible terminal
+ * window when the MCP client started bun without a console (#7560). `--bun`
+ * makes Bun run the script directly. Must match `bundled_bun_mcp_args`
+ * in crates/screenpipe-engine/src/cli/agent.rs, which reconciles the same
+ * configs natively.
+ */
+export function bundledBunMcpArgs(): string[] {
+  let windows = false;
+  try {
+    windows = platform() === "windows";
+  } catch { /* not running inside Tauri */ }
+  return windows ? ["x", "--bun", "screenpipe-mcp@latest"] : ["x", "screenpipe-mcp@latest"];
+}
+
+/**
  * MCP install config for screenpipe. Prefers the `bun` binary we ship with the
  * desktop app over `npx`: no Node dependency, ~3× faster cold start, absolute
  * path. `forceNpx` is for copy-paste configs aimed at users without the app.
  */
 export async function buildMcpConfig(opts?: {
   forceNpx?: boolean;
-  client?: ConnectAllToolId | "grok";
+  client?: ConnectAllToolId | "grok" | "perplexity";
 }): Promise<McpCommand> {
   const apiKey = await resolveLocalApiKeyForMcp();
 
@@ -160,7 +196,7 @@ export async function buildMcpConfig(opts?: {
   try {
     const res = await commands.bunCheck();
     if (res.status === "ok" && res.data.available && res.data.path) {
-      return { command: res.data.path, args: ["x", "screenpipe-mcp@latest"], env };
+      return { command: res.data.path, args: bundledBunMcpArgs(), env };
     }
   } catch { /* fall through to npx */ }
   // Unintended fallback: the desktop app should always ship a bundled `bun`, so
@@ -534,98 +570,121 @@ export async function uninstallCodexMcp(): Promise<void> {
 }
 
 // ─── OpenClaw ─────────────────────────────────────────────────────────────────
-// MCP servers live under mcpServers in ~/.openclaw/openclaw.json (stdio
-// transport); skills under ~/.openclaw/skills. Verified against a live install.
-
+// OpenClaw uses JSON5 and mcp.servers, unlike Claude's mcpServers map.
 export async function getOpenclawMcpConfigPath(): Promise<string> {
-  const home = await homeDir();
-  return join(home, ".openclaw", "openclaw.json");
+  return join(await homeDir(), ".openclaw", "openclaw.json");
+}
+
+function configObject(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be an object — screenpipe won't overwrite it`);
+  }
+  return value as Record<string, unknown>;
+}
+
+async function readOpenclawConfig(): Promise<Record<string, unknown>> {
+  const path = await getOpenclawMcpConfigPath();
+  const text = (await readConfigText(path)) ?? "";
+  let root: Record<string, unknown>;
+  try {
+    root = configObject(text.trim() ? JSON5.parse(text) : {}, path);
+  } catch {
+    throw new Error(`${path} is not valid JSON5 — screenpipe won't overwrite it`);
+  }
+  const mcp = root.mcp === undefined ? {} : configObject(root.mcp, `${path}: mcp`);
+  if (mcp.servers !== undefined) configObject(mcp.servers, `${path}: mcp.servers`);
+  if (root.mcpServers !== undefined) configObject(root.mcpServers, `${path}: mcpServers`);
+  return root;
+}
+
+// Move the legacy map written by older Screenpipe versions into the native
+// location. Preserve every unrelated server; ambiguous collisions stay untouched.
+function migrateOpenclawServers(root: Record<string, unknown>): Record<string, unknown> {
+  const mcp = (root.mcp ??= {}) as Record<string, unknown>;
+  const servers = (mcp.servers ??= {}) as Record<string, unknown>;
+  for (const [name, server] of Object.entries((root.mcpServers ?? {}) as Record<string, unknown>)) {
+    if (name.toLowerCase() === "screenpipe") continue;
+    if (Object.hasOwn(servers, name) && JSON.stringify(servers[name]) !== JSON.stringify(server)) {
+      throw new Error(`OpenClaw has conflicting MCP entries for ${name} — resolve them before reconnecting`);
+    }
+    servers[name] = server;
+  }
+  delete root.mcpServers;
+  return servers;
 }
 
 export async function isOpenclawMcpInstalled(): Promise<boolean> {
   try {
-    const config = JSON.parse(await readTextFile(await getOpenclawMcpConfigPath()));
-    return !!getScreenpipeServer(config);
+    const root = await readOpenclawConfig();
+    if (root.mcpServers !== undefined) return false;
+    const servers = (root.mcp as Record<string, unknown> | undefined)?.servers as Record<string, unknown> | undefined;
+    const key = screenpipeServerKey(servers);
+    return !!(key && servers?.[key]);
   } catch { return false; }
 }
 
 export async function installOpenclawMcp(): Promise<McpCommand> {
-  const configPath = await getOpenclawMcpConfigPath();
-  // openclaw.json holds the whole gateway/agent config — preserve everything
-  // and only set mcpServers.screenpipe.
-  const config = await readJsonConfigStrict(configPath);
+  const root = await readOpenclawConfig();
+  const servers = migrateOpenclawServers(root);
   const mcp = await buildMcpConfig({ client: "openclaw" });
-  setScreenpipeServer(config, { ...mcp, transport: "stdio" });
-  await writeJsonConfig(configPath, config);
+  for (const name of Object.keys(servers)) if (name.toLowerCase() === "screenpipe") delete servers[name];
+  servers.screenpipe = { ...mcp, transport: "stdio" };
+  await writeJsonConfig(await getOpenclawMcpConfigPath(), root);
   return mcp;
 }
 
 export async function uninstallOpenclawMcp(): Promise<void> {
-  await removeScreenpipeFromJsonConfig(await getOpenclawMcpConfigPath());
+  const root = await readOpenclawConfig();
+  const before = JSON.stringify(root);
+  if (root.mcp === undefined && root.mcpServers === undefined) return;
+  const servers = migrateOpenclawServers(root);
+  for (const name of Object.keys(servers)) if (name.toLowerCase() === "screenpipe") delete servers[name];
+  if (JSON.stringify(root) !== before) await writeJsonConfig(await getOpenclawMcpConfigPath(), root);
 }
 
 // ─── Hermes ──────────────────────────────────────────────────────────────────
-// YAML config at ~/.hermes/config.yaml. No YAML parser in the frontend, so we
-// only ever add or remove the exact block we write ourselves; anything
-// hand-authored fails loudly instead of getting string-sliced.
-
+// Edit the YAML document tree so comments and unrelated servers survive.
+// All writes still use the shared backup, symlink resolution and atomic rename.
 export async function getHermesConfigPath(): Promise<string> {
-  const home = await homeDir();
-  return join(home, ".hermes", "config.yaml");
+  return join(await homeDir(), ".hermes", "config.yaml");
 }
 
-// Hermes ships a commented-out `# mcp_servers:` example block in its default
-// config.yaml — substring checks match it and wrongly report a hand-authored
-// block. Only uncommented lines count.
-const HERMES_MCP_BLOCK = /^mcp_servers:\s*$/m;
+function parseHermesConfig(text: string, path: string) {
+  const doc = parseDocument(text);
+  if (doc.errors.length || (doc.contents !== null && !isMap(doc.contents))) {
+    throw new Error(`${path} is not valid YAML — screenpipe won't overwrite it`);
+  }
+  const servers = doc.get("mcp_servers", true);
+  if (servers !== undefined && !isMap(servers)) {
+    throw new Error(`${path} has a custom mcp_servers block — expected a mapping`);
+  }
+  return doc;
+}
 
-function hermesHasScreenpipe(content: string): boolean {
-  return content.split("\n").some(
-    (l) =>
-      !l.trimStart().startsWith("#") &&
-      (/^\s+screenpipe:/i.test(l) || l.toLowerCase().includes("screenpipe-mcp"))
+function hermesServerKeys(doc: ReturnType<typeof parseHermesConfig>): string[] {
+  const servers = doc.get("mcp_servers", true);
+  if (!isMap(servers)) return [];
+  return servers.items.flatMap(({ key }) =>
+    isScalar(key) && typeof key.value === "string" && key.value.toLowerCase() === "screenpipe"
+      ? [key.value] : []
   );
 }
 
 export async function isHermesMcpInstalled(): Promise<boolean> {
   try {
-    return hermesHasScreenpipe(await readTextFile(await getHermesConfigPath()));
+    const path = await getHermesConfigPath();
+    const doc = parseHermesConfig((await readConfigText(path)) ?? "", path);
+    return hermesServerKeys(doc).some(key => isMap(doc.getIn(["mcp_servers", key], true)));
   } catch { return false; }
 }
 
 export async function installHermesMcp(): Promise<McpCommand> {
   const configPath = await getHermesConfigPath();
+  const doc = parseHermesConfig((await readConfigText(configPath)) ?? "", configPath);
   const mcp = await buildMcpConfig({ client: "hermes" });
-  const { command, args, env } = mcp;
-  const existing = (await readConfigText(configPath)) ?? "";
-
-  if (hermesHasScreenpipe(existing)) {
-    return mcp; // already wired — leave hand-edited YAML alone
-  }
-
-  const envBlock =
-    env && Object.keys(env).length > 0
-      ? `\n    env:\n${Object.entries(env)
-          .map(([k, v]) => `      ${k}: ${JSON.stringify(v)}`)
-          .join("\n")}`
-      : "";
-  const server = `  screenpipe:\n    command: ${JSON.stringify(command)}\n    args:\n${args
-    .map((a) => `      - ${JSON.stringify(a)}`)
-    .join("\n")}${envBlock}\n`;
-
-  if (HERMES_MCP_BLOCK.test(existing)) {
-    // A real (uncommented) hand-authored block we can't safely string-merge
-    // into. Fail loudly so the per-tool status shows failed instead of a
-    // silent fake success.
-    throw new Error(
-      "~/.hermes/config.yaml already has an mcp_servers block — add the screenpipe server manually"
-    );
-  }
-
-  let out = existing;
-  if (out && !out.endsWith("\n")) out += "\n";
-  out += `mcp_servers:\n${server}`;
-  await replaceConfig(configPath, out);
+  for (const key of hermesServerKeys(doc)) doc.deleteIn(["mcp_servers", key]);
+  doc.setIn(["mcp_servers", "screenpipe"], mcp);
+  await replaceConfig(configPath, doc.toString());
   return mcp;
 }
 
@@ -633,35 +692,13 @@ export async function uninstallHermesMcp(): Promise<void> {
   const configPath = await getHermesConfigPath();
   const existing = await readConfigText(configPath);
   if (existing === null) return;
-
-  // Strip exactly the block installHermesMcp writes: the `mcp_servers:` line
-  // plus its indented children — but only when screenpipe is its sole child.
-  // No real (uncommented) block means nothing we wrote — no-op.
-  const lines = existing.split("\n");
-  const start = lines.findIndex((l) => /^mcp_servers:\s*$/.test(l));
-  if (start === -1) return;
-  let end = start + 1;
-  const topLevelChildren: string[] = [];
-  while (end < lines.length && (/^\s+\S/.test(lines[end]) || lines[end].trim() === "")) {
-    const m = lines[end].match(/^  (\S[^:]*):/);
-    if (m) topLevelChildren.push(m[1]);
-    end++;
-  }
-  const onlyScreenpipe =
-    topLevelChildren.length === 1 &&
-    topLevelChildren[0].toLowerCase() === "screenpipe";
-  const blockText = lines.slice(start, end).join("\n");
-  if (!onlyScreenpipe || !blockText.toLowerCase().includes("screenpipe-mcp")) {
-    throw new Error(
-      "~/.hermes/config.yaml has a customized mcp_servers block — remove the screenpipe entry manually"
-    );
-  }
-
-  const next = [...lines.slice(0, start), ...lines.slice(end)]
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .replace(/^\n+/, "");
-  await replaceConfig(configPath, next);
+  const doc = parseHermesConfig(existing, configPath);
+  const keys = hermesServerKeys(doc);
+  if (!keys.length) return;
+  for (const key of keys) doc.deleteIn(["mcp_servers", key]);
+  const servers = doc.get("mcp_servers", true);
+  if (isMap(servers) && !servers.items.length) doc.delete("mcp_servers");
+  await replaceConfig(configPath, doc.toString());
 }
 
 // VS Code's default user profile uses JSONC and a `servers` map.
@@ -669,15 +706,15 @@ export async function getVscodeMcpConfigPath(): Promise<string> {
   return join(await configDir(), "Code", "User", "mcp.json");
 }
 
-function parseVscodeConfig(text: string, path: string): Record<string, unknown> {
+function parseJsoncMcpConfig(text: string, path: string, serverKey: string): Record<string, unknown> {
   const errors: ParseError[] = [];
   const parsed = parse(text, errors, { allowTrailingComma: true, allowEmptyContent: true });
   const root = parsed === undefined ? {} : parsed;
   if (errors.length || !root || typeof root !== "object" || Array.isArray(root)) {
     throw new Error(`${path} is not valid JSON — fix or remove it; screenpipe won't overwrite it`);
   }
-  if ("servers" in root && (!root.servers || typeof root.servers !== "object" || Array.isArray(root.servers))) {
-    throw new Error(`${path}: servers is present but not an object`);
+  if (serverKey in root && (!root[serverKey] || typeof root[serverKey] !== "object" || Array.isArray(root[serverKey]))) {
+    throw new Error(`${path}: ${serverKey} is present but not an object`);
   }
   return root;
 }
@@ -685,7 +722,7 @@ function parseVscodeConfig(text: string, path: string): Record<string, unknown> 
 export async function isVscodeMcpInstalled(): Promise<boolean> {
   try {
     const path = await getVscodeMcpConfigPath();
-    const root = parseVscodeConfig(await readTextFile(path), path);
+    const root = parseJsoncMcpConfig(await readTextFile(path), path, "servers");
     const servers = root.servers as Record<string, { type?: string }> | undefined;
     return Object.entries(servers ?? {}).some(([key, value]) =>
       key.toLowerCase() === "screenpipe" && value?.type === "stdio");
@@ -695,7 +732,7 @@ export async function isVscodeMcpInstalled(): Promise<boolean> {
 async function updateVscodeMcp(mcp?: McpCommand): Promise<void> {
   const path = await getVscodeMcpConfigPath();
   let text = (await readConfigText(path)) ?? "";
-  const root = parseVscodeConfig(text, path);
+  const root = parseJsoncMcpConfig(text, path, "servers");
   const servers = root.servers as Record<string, unknown> | undefined;
   const keys = Object.keys(servers ?? {}).filter((key) => key.toLowerCase() === "screenpipe");
   if (!mcp && !keys.length) return;
@@ -729,6 +766,87 @@ export async function installVscodeMcp(): Promise<McpCommand> {
 
 export async function uninstallVscodeMcp(): Promise<void> {
   await updateVscodeMcp();
+}
+
+// OpenCode uses XDG paths on every OS (including macOS), not configDir().
+// https://opencode.ai/docs/config/ and https://opencode.ai/docs/mcp-servers/
+async function getOpencodeConfigDir(): Promise<string> {
+  const xdg = await commands.getEnv("XDG_CONFIG_HOME");
+  return join(xdg || await join(await homeDir(), ".config"), "opencode");
+}
+
+async function getOpencodeConfigPaths(): Promise<string[]> {
+  const dir = await getOpencodeConfigDir();
+  // Match OpenCode's global writer priority. Lower layers are also removed on
+  // disconnect so an older entry cannot become active again.
+  return Promise.all(["opencode.jsonc", "opencode.json", "config.json"].map(file => join(dir, file)));
+}
+
+export async function getOpencodeMcpConfigPath(): Promise<string> {
+  const paths = await getOpencodeConfigPaths();
+  for (const path of paths) if (await exists(path)) return path;
+  return paths[0];
+}
+
+export async function isOpencodeMcpInstalled(): Promise<boolean> {
+  try {
+    const servers: Record<string, { type?: string; command?: unknown; enabled?: boolean }> = {};
+    for (const path of (await getOpencodeConfigPaths()).reverse()) {
+      const text = await readConfigText(path);
+      if (text === null) continue;
+      const root = parseJsoncMcpConfig(text, path, "mcp");
+      for (const [key, value] of Object.entries(root.mcp ?? {})) {
+        servers[key] = { ...servers[key], ...(value as object) };
+      }
+    }
+    return Object.entries(servers).some(([key, value]) =>
+      key.toLowerCase() === "screenpipe" && value.type === "local" &&
+      Array.isArray(value.command) && value.command.length > 0 && value.enabled !== false);
+  } catch { return false; }
+}
+
+async function updateOpencodeMcp(path: string, mcp?: McpCommand): Promise<void> {
+  let text = (await readConfigText(path)) ?? "";
+  const root = parseJsoncMcpConfig(text, path, "mcp");
+  const servers = root.mcp as Record<string, unknown> | undefined;
+  const keys = Object.keys(servers ?? {}).filter(key => key.toLowerCase() === "screenpipe");
+  if (!mcp && !keys.length) return;
+  const options = { formattingOptions: { insertSpaces: true, tabSize: 2 } };
+  const primary = keys[0] ?? "screenpipe";
+  for (const key of mcp ? keys.slice(1) : keys) {
+    text = applyEdits(text, modify(text, ["mcp", key], undefined, options));
+  }
+  if (mcp) {
+    const previous = servers?.[primary];
+    if (!previous || typeof previous !== "object" || Array.isArray(previous)) {
+      text = applyEdits(text, modify(text, ["mcp", primary], {}, options));
+    }
+    // Remove fields from a previous remote/standard MCP entry that OpenCode's
+    // strict local schema rejects. Keep local user options such as timeout/cwd.
+    for (const key of ["url", "headers", "oauth", "args", "env", "transport"]) {
+      text = applyEdits(text, modify(text, ["mcp", primary, key], undefined, options));
+    }
+    for (const [key, value] of Object.entries({
+      type: "local", command: [mcp.command, ...mcp.args],
+      environment: mcp.env ?? {}, enabled: true,
+    })) {
+      text = applyEdits(text, modify(text, ["mcp", primary, key], value, options));
+    }
+  }
+  await replaceConfig(path, text);
+}
+
+export async function installOpencodeMcp(): Promise<McpCommand> {
+  const path = await getOpencodeMcpConfigPath();
+  const mcp = await buildMcpConfig({ client: "opencode" });
+  const config = await commands.getLocalApiConfig() as { port?: number };
+  if (config?.port) mcp.env = { ...mcp.env, SCREENPIPE_API_URL: `http://localhost:${config.port}` };
+  await updateOpencodeMcp(path, mcp);
+  return mcp;
+}
+
+export async function uninstallOpencodeMcp(): Promise<void> {
+  for (const path of await getOpencodeConfigPaths()) await updateOpencodeMcp(path);
 }
 
 // ─── Windsurf ────────────────────────────────────────────────────────────────
@@ -819,6 +937,65 @@ export async function uninstallGeminiMcp(): Promise<void> {
   await removeScreenpipeFromJsonConfig(await getGeminiMcpConfigPath());
 }
 
+// These clients use mcpServers in their documented user-level JSON config.
+// Cline targets the default VS Code profile; Kiro targets the IDE config.
+export type LocalJsonMcpToolId = "antigravity" | "cline" | "kiro";
+
+export async function getLocalJsonMcpConfigPath(id: LocalJsonMcpToolId): Promise<string> {
+  const home = await homeDir();
+  switch (id) {
+    case "antigravity": return join(home, ".gemini", "config", "mcp_config.json");
+    case "kiro": return join(home, ".kiro", "settings", "mcp.json");
+    case "cline": return join(await configDir(), "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json");
+  }
+}
+
+async function readLocalJsonMcpConfig(id: LocalJsonMcpToolId) {
+  const path = await getLocalJsonMcpConfigPath(id);
+  const config = await readJsonConfigStrict(path);
+  if ("mcpServers" in config && (!config.mcpServers || typeof config.mcpServers !== "object" || Array.isArray(config.mcpServers))) {
+    throw new Error(`${path}: mcpServers is present but not an object`);
+  }
+  return { path, config };
+}
+
+export async function isLocalJsonMcpInstalled(id: LocalJsonMcpToolId): Promise<boolean> {
+  try {
+    const { config } = await readLocalJsonMcpConfig(id);
+    const entry = getScreenpipeServer(config) as Record<string, unknown> | undefined;
+    return !!entry && typeof entry.command === "string" && entry.command.trim().length > 0 && entry.disabled !== true && !entry.url && !entry.serverUrl;
+  } catch { return false; }
+}
+
+async function installLocalJsonMcp(id: LocalJsonMcpToolId): Promise<McpCommand> {
+  const { path, config } = await readLocalJsonMcpConfig(id);
+  const mcp = await buildMcpConfig({ client: id });
+  setScreenpipeServer(config, mcp);
+  await writeJsonConfig(path, config);
+  return mcp;
+}
+
+async function uninstallLocalJsonMcp(id: LocalJsonMcpToolId): Promise<void> {
+  const { path } = await readLocalJsonMcpConfig(id);
+  await removeScreenpipeFromJsonConfig(path);
+}
+
+export async function isPerplexityDetected(os: string): Promise<boolean> {
+  if (os !== "macos") return false;
+  for (const path of ["/Applications/Perplexity.app", await join(await homeDir(), "Applications", "Perplexity.app")]) {
+    try { if (await exists(path)) return true; } catch { /* check the other install location */ }
+  }
+  return false;
+}
+
+// Perplexity's Mac helper accepts a command, not a writable public config file.
+// Generate only on explicit copy; never persist credentials in UI state/logs.
+export async function buildPerplexitySetupCommand(): Promise<string> {
+  const mcp = await buildMcpConfig({ client: "perplexity" });
+  const quote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
+  return ["/usr/bin/env", ...Object.entries(mcp.env ?? {}).map(([key, value]) => quote(`${key}=${value}`)), quote(mcp.command), ...mcp.args.map(quote)].join(" ");
+}
+
 // ─── Transactional Settings connect / disconnect orchestrators (#5291) ──────
 
 // Tools whose agent reads global SKILL.md skills. Runner has no global skills
@@ -846,6 +1023,10 @@ const INSTALL_MCP: Record<Exclude<ConnectAllToolId, "grokbot">, () => Promise<Mc
   runner: installRunnerMcp,
   windsurf: installWindsurfMcp,
   vscode: installVscodeMcp,
+  opencode: installOpencodeMcp,
+  antigravity: () => installLocalJsonMcp("antigravity"),
+  cline: () => installLocalJsonMcp("cline"),
+  kiro: () => installLocalJsonMcp("kiro"),
 };
 
 const UNINSTALL_MCP: Record<Exclude<ConnectAllToolId, "grokbot">, () => Promise<void>> = {
@@ -859,6 +1040,10 @@ const UNINSTALL_MCP: Record<Exclude<ConnectAllToolId, "grokbot">, () => Promise<
   runner: uninstallRunnerMcp,
   windsurf: uninstallWindsurfMcp,
   vscode: uninstallVscodeMcp,
+  opencode: uninstallOpencodeMcp,
+  antigravity: () => uninstallLocalJsonMcp("antigravity"),
+  cline: () => uninstallLocalJsonMcp("cline"),
+  kiro: () => uninstallLocalJsonMcp("kiro"),
 };
 
 async function setAutoConnectOptOut(id: ConnectAllToolId, optOut: boolean): Promise<void> {
@@ -1020,7 +1205,7 @@ export function friendlyToolError(err: unknown): FriendlyToolError {
   // Cause only — the fix is inferable from the retry button + open-file
   // action every surface renders next to this message. No embedded paths:
   // that's the open-file button's job.
-  if (detail.includes("not valid JSON")) {
+  if (detail.includes("not valid JSON") || detail.includes("not valid YAML")) {
     return { message: "config file has a syntax error", path, detail };
   }
   if (detail.includes("could not read")) {
@@ -1068,13 +1253,24 @@ export async function isToolConfigHealthy(id: ConnectAllToolId): Promise<boolean
         await readJsonConfigStrict(await getGeminiMcpConfigPath());
         return true;
       case "openclaw":
-        await readJsonConfigStrict(await getOpenclawMcpConfigPath());
+        await readOpenclawConfig();
         return true;
-      case "vscode": {
-        const path = await getVscodeMcpConfigPath();
-        parseVscodeConfig((await readConfigText(path)) ?? "", path);
+      case "opencode": {
+        for (const path of await getOpencodeConfigPaths()) {
+          parseJsoncMcpConfig((await readConfigText(path)) ?? "", path, "mcp");
+        }
         return true;
       }
+      case "vscode": {
+        const path = await getVscodeMcpConfigPath();
+        parseJsoncMcpConfig((await readConfigText(path)) ?? "", path, "servers");
+        return true;
+      }
+      case "antigravity":
+      case "cline":
+      case "kiro":
+        await readLocalJsonMcpConfig(id);
+        return true;
       case "windsurf":
         await readJsonConfigStrict(await getWindsurfMcpConfigPath());
         return true;
@@ -1087,9 +1283,9 @@ export async function isToolConfigHealthy(id: ConnectAllToolId): Promise<boolean
         await readConfigText(await getCodexConfigPath());
         return true;
       case "hermes": {
-        const text = (await readConfigText(await getHermesConfigPath())) ?? "";
-        // Our one refusal: a hand-authored mcp_servers block without screenpipe.
-        return hermesHasScreenpipe(text) || !HERMES_MCP_BLOCK.test(text);
+        const path = await getHermesConfigPath();
+        parseHermesConfig((await readConfigText(path)) ?? "", path);
+        return true;
       }
     }
   } catch {

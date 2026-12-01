@@ -18,6 +18,7 @@ import { commands } from "@/lib/utils/tauri";
 import { notifyConnectionsUpdated } from "@/lib/connections-events";
 import { toast } from "@/components/ui/use-toast";
 import posthog from "posthog-js";
+import { dismissCalendarNudge } from "@/lib/calendar-nudge";
 import { localFetch } from "@/lib/api";
 import { GoogleOAuthUnverifiedAppHint } from "./google-oauth-unverified-app-hint";
 import { useGT } from "gt-react";
@@ -190,7 +191,11 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
     setDisconnecting(key);
     const remainingAccounts = accounts.filter(account => (account.instance ?? "__default__") !== key);
     try {
-      await commands.oauthDisconnect("google-calendar", instance ?? null);
+      // Saving reminder preferences must not block removal of the account.
+      void dismissCalendarNudge().catch((error) => console.error("calendar nudge: disconnect suppression could not be saved", error));
+      const result = await commands.oauthDisconnect("google-calendar", instance ?? null);
+      if (result.status === "error") throw new Error(result.error);
+      if (!result.data) throw new Error(ui("Disconnect was not completed. Please try again."));
       setAccounts(remainingAccounts);
       await fetchStatus();
       posthog.capture("google_calendar_disconnected");
@@ -202,6 +207,11 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
       }
     } catch (e) {
       console.error("failed to disconnect google calendar:", e);
+      toast({
+        title: ui("Google calendar disconnect failed"),
+        description: e instanceof Error ? e.message : String(e),
+        variant: "destructive",
+      });
     }
     setDisconnecting(null);
   };
@@ -285,6 +295,7 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
                             size="sm"
                             onClick={() => handleDisconnect(account.instance)}
                             disabled={isDisconnecting}
+                            aria-label={ui("Disconnect {account}", { account: account.displayName || account.instance || "Google account" })}
                             className="text-xs text-muted-foreground hover:text-destructive h-6 px-2 shrink-0"
                           >
                             {isDisconnecting ? (

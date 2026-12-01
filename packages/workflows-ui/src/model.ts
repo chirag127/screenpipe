@@ -82,6 +82,8 @@ export type WorkflowEvidence = {
 };
 
 export type WorkflowScreenshot = {
+  // Legacy name: the recorder matched this frame to a source. This does not
+  // establish that its visible contents demonstrate the procedural step.
   visualVerified?: boolean;
   frameId: number;
   timestamp: string;
@@ -90,7 +92,22 @@ export type WorkflowScreenshot = {
   dataUrl: string;
 };
 
+export type WorkflowImageLayout = { order: number[]; hidden: number[]; beforeText: boolean };
+
+export type WorkflowVariable = {
+  id: string; kind: "input" | "output"; name: string; description: string;
+  examples: { stepId: string; field: string; value: string }[];
+};
+export type WorkflowVersion = { revision: number; at: string; snapshot: Omit<WorkflowMap, "versions"> };
 export type WorkflowStage = {
+  id?: string;
+  requiredAccess?: string;
+  exceptions?: string;
+  escalation?: string;
+  responseTemplate?: string;
+  linkedWorkflowId?: string;
+  imageLayout?: WorkflowImageLayout;
+  timing?: WorkflowTiming | null;
   userEdited?: boolean;
   name: string;
   description: string;
@@ -105,6 +122,7 @@ export type WorkflowStage = {
   screenshot?: WorkflowScreenshot | null;
   screenshots?: WorkflowScreenshot[];
   procedure?: Array<{
+    id?: string;
     userEdited?: boolean;
     kind: "action" | "input" | "output" | "decision" | "check";
     text: string;
@@ -155,9 +173,14 @@ export type WorkflowTiming = {
 };
 
 export type WorkflowMap = {
+  variables?: WorkflowVariable[];
+  archived?: boolean;
+  reviewStatus?: "needs-review" | "needs-edits" | "reviewed";
+  reviewNote?: string;
+  versions?: WorkflowVersion[];
   id?: string;
   revision?: number;
-  userCorrection?: string;
+  userCorrection?: string | null;
   userEditedAt?: string;
   catalogStatus?: "current" | "not-reobserved";
   lastReviewedAt?: string;

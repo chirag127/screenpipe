@@ -34,6 +34,24 @@ fn snapshot(events: Vec<CalendarEventItem>) -> snapshots::CalendarSnapshots {
 }
 
 #[test]
+fn reference_reminder_does_not_schedule_or_suppress_the_later_call() {
+    let items = crate::google_calendar::parse_meeting_events(json!([
+        {"id":"prep", "start":"2026-10-08T16:15:00-07:00", "end":"2026-10-08T16:25:00-07:00", "meetingUrl":"https://meet.google.com/abc-defg-hij", "excludeFromMeetingDetection":true},
+        {"id":"call", "start":"2026-10-08T17:00:00-07:00", "end":"2026-10-08T17:30:00-07:00", "meetingUrl":"https://meet.google.com/abc-defg-hij"}
+    ])).unwrap();
+    let snapshot = snapshot(items);
+    let prep_time = DateTime::parse_from_rfc3339("2026-10-08T16:14:30-07:00")
+        .unwrap()
+        .timestamp();
+    let mut ledger = Ledger::default();
+    ledger.reconcile(&snapshot, prep_time);
+    assert!(ledger.due(&snapshot, prep_time, 30).is_empty());
+    let due = ledger.due(&snapshot, prep_time + 45 * 60, 30);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].1.id, "call");
+}
+
+#[test]
 fn reminder_clock_fires_at_configured_offset_without_another_calendar_refresh() {
     let snapshot = snapshot(vec![event("one", 120)]);
     let ledger = Ledger::default();
@@ -282,4 +300,56 @@ async fn reminder_real_storage_failure_survives_rotation_and_support_redaction()
         read_ledger(&corrupt).err().unwrap().kind(),
         std::io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn independent_google_accounts_preserve_failed_account_receipts_across_restart() {
+    let healthy = CalendarSource::GoogleAccount("a".repeat(64));
+    let failed = CalendarSource::GoogleAccount("b".repeat(64));
+    let snapshot = snapshots::CalendarSnapshots {
+        sources: BTreeMap::from([
+            (healthy.clone(), vec![event("healthy", 30)]),
+            (failed.clone(), vec![event("failed", 60)]),
+        ]),
+    };
+    let mut ledger = Ledger::default();
+    ledger.reconcile(&snapshot, NOW);
+    let path = tempfile::tempdir().unwrap();
+    let file = path.path().join("ledger.json");
+    write_ledger(&file, &ledger).unwrap();
+    let mut restarted = read_ledger(&file).unwrap();
+    let healthy_only = snapshots::CalendarSnapshots {
+        sources: BTreeMap::from([(healthy, vec![event("healthy", 30)])]),
+    };
+    restarted.reconcile(&healthy_only, NOW);
+    assert_eq!(restarted.observed[&failed].len(), 1);
+    assert_eq!(restarted.due(&healthy_only, NOW, 30).len(), 1);
+    assert!(restarted
+        .receipts
+        .values()
+        .all(|r| r.disposition != Disposition::Removed));
+    // Existing pre-upgrade enum map keys still load.
+    assert!(serde_json::from_str::<Ledger>(
+        r#"{"observed":{"Google":{},"Native":{},"Ics":{}},"receipts":{}}"#
+    )
+    .is_ok());
+}
+
+#[test]
+fn google_account_migration_keeps_previous_reminder_dismissals() {
+    let original = snapshot(vec![event("one", 30)]);
+    let mut ledger = Ledger::default();
+    ledger.reconcile(&original, NOW);
+    let (occurrence, _) = ledger.due(&original, NOW, 30).pop().unwrap();
+    ledger.record(&occurrence, Disposition::Emitted);
+    let serialized = serde_json::to_string(&ledger).unwrap();
+    let mut restarted: Ledger = serde_json::from_str(&serialized).unwrap();
+    let account = snapshots::CalendarSnapshots {
+        sources: BTreeMap::from([(
+            CalendarSource::GoogleAccount("a".repeat(64)),
+            vec![event("one", 30)],
+        )]),
+    };
+    restarted.reconcile(&account, NOW);
+    assert!(restarted.due(&account, NOW, 30).is_empty());
 }

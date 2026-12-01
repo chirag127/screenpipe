@@ -50,7 +50,7 @@ fn fetch_account(url: &str, token: &str, timeout: Duration) -> Result<AccountRef
         .map_err(|_| "could not create account refresh client".to_string())?;
     let response = client
         .post(url)
-        .json(&serde_json::json!({ "token": token, "verify": true }))
+        .json(&serde_json::json!({ "token": token, "verify": true, "prefer_workspace": true }))
         .send()
         .map_err(|error| {
             if error.is_timeout() {
@@ -260,9 +260,11 @@ fn classify_authentication(
 /// Shared Consumer/Enterprise bootstrap resolver. Signup-free builds take the
 /// immediate branch; otherwise only the build-specific credential check varies.
 fn resolve(app: &tauri::AppHandle, settings: &mut SettingsStore) -> AuthenticationStatus {
-    let status = classify_authentication(
-        !crate::personal_local_build() && !crate::should_skip_onboarding(), || {
-        if cfg!(feature = "enterprise-build") {
+    let status = classify_authentication(!crate::should_skip_onboarding(), || {
+        if !crate::app_mode::for_settings(settings) {
+            refresh_consumer_account(app, settings);
+        }
+        if crate::app_mode::for_settings(settings) {
             let authenticated = crate::enterprise_sync::authorize_startup(app);
             // Enterprise verification also persists the recording policy.
             // The first native recorder uses this bootstrap snapshot.
@@ -271,7 +273,6 @@ fn resolve(app: &tauri::AppHandle, settings: &mut SettingsStore) -> Authenticati
             }
             authenticated
         } else {
-            refresh_consumer_account(app, settings);
             settings.has_cloud_authentication()
         }
     });
@@ -361,7 +362,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/api/user"))
             .and(body_json(
-                json!({ "token": "test-session", "verify": true }),
+                json!({ "token": "test-session", "verify": true, "prefer_workspace": true }),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(paid_response()))
             .expect(1)

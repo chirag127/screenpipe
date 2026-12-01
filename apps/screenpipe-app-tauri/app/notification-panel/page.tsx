@@ -9,6 +9,7 @@ import { listen, emit } from "@tauri-apps/api/event";
 import { commands } from "@/lib/utils/tauri";
 import posthog from "posthog-js";
 import ReactMarkdown from "react-markdown";
+import { ImageAltText } from "@/components/markdown/image-alt-text";
 import {
   notificationUrlTransform,
   openScreenpipeViewerLink,
@@ -36,6 +37,9 @@ import { qualifiedValue } from "@/lib/analytics/qualified-value";
 import { NotificationActionButton } from "@/components/notification-action-button";
 import { isNotificationFeedbackEligible } from "@/lib/ai-feedback";
 import { NotificationFeedback } from "@/components/notification-feedback";
+import { MeetingJoinNotification } from "@/components/meeting-join-notification";
+import { isMeetingNotificationCard } from "@/lib/notifications/meeting-join";
+import { showNotificationPanel } from "@/lib/hooks/use-notification-panel";
 import { useGT } from "gt-react";
 
 
@@ -46,6 +50,7 @@ interface NotificationPayload {
   body: string;
   actions: NotificationAction[];
   autoDismissMs?: number;
+  overlayScale?: number;
   pipe_name?: string;
   source_session_id?: string;
   source_message_id?: string;
@@ -149,6 +154,7 @@ export default function NotificationPanelPage() {
         ...notificationAnalyticsProperties(payload, "toast"),
       });
 
+      let alreadyDismissed = false;
       try {
         // New typed action dispatch (pipe notifications)
         if (actionObj?.type) {
@@ -173,12 +179,28 @@ export default function NotificationPanelPage() {
             }
             return;
           }
+          if (actionObj.type === "meeting_join") {
+            // The native overlay closes as soon as a join choice is clicked.
+            // Match that feedback while the browser-backed action completes.
+            await hide("action");
+            alreadyDismissed = true;
+          }
+          let screenDetailFailed = false;
           await executeNotificationAction(actionObj, {
+            onScreenDetailError: () => { screenDetailFailed = true; },
             pipeName: payload?.pipe_name,
             sourceId: payload?.id,
             sourceUrl: payload?.source_url,
           });
-          await hide("action");
+          if (!alreadyDismissed) await hide("action");
+          if (screenDetailFailed) {
+            await showNotificationPanel({
+              id: "meeting-screen-detail-failed", type: "warning",
+              title: ui("Screen detail could not start"),
+              body: ui("You can still join your meeting normally."),
+              actions: [], autoDismissMs: 12000,
+            });
+          }
           return;
         }
 
@@ -262,7 +284,7 @@ export default function NotificationPanelPage() {
         });
       }
 
-      await hide("action");
+      if (!alreadyDismissed) await hide("action");
     },
     [
       payload?.type,
@@ -271,6 +293,7 @@ export default function NotificationPanelPage() {
       payload?.pipe_name,
       payload?.source_url,
       hide,
+      ui,
     ],
   );
 
@@ -434,6 +457,14 @@ export default function NotificationPanelPage() {
 
   if (!payload || !visible) {
     return null;
+  }
+
+  if (isMeetingNotificationCard(payload.actions)) {
+    return <MeetingJoinNotification key={payload.id} {...payload}
+      scale={payload.overlayScale ?? 1}
+      onAction={handleAction} onDismiss={() => void hide("explicit")}
+      onMouseEnter={() => { hoveredRef.current = true; }}
+      onMouseLeave={() => { hoveredRef.current = false; }} />;
   }
 
   const visibleActions = payload.actions.filter(
@@ -660,6 +691,8 @@ export default function NotificationPanelPage() {
                     </>
                   );
                 },
+                // Bodies come from pipes, so images show alt text only.
+                img: ImageAltText,
               }}
             >
               {payload.body}

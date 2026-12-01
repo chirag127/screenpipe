@@ -7,7 +7,9 @@
 // with timestamped backups, connect rolls back skills when the MCP write
 // fails, and disconnect stays idempotent.
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parse as parseJsonc } from "jsonc-parser";
+import { parse as parseYaml } from "yaml";
 
 const fsMock = vi.hoisted(() => ({
   files: new Map<string, string>(),
@@ -16,6 +18,14 @@ const fsMock = vi.hoisted(() => ({
 }));
 
 const pathMock = vi.hoisted(() => ({ home: "/Users/test" }));
+
+// Like the real plugin outside Tauri, platform() throws unless a test sets it.
+const osMock = vi.hoisted(() => ({
+  platform: vi.fn((): string => {
+    throw new Error("not running inside Tauri");
+  }),
+}));
+vi.mock("@tauri-apps/plugin-os", () => osMock);
 
 const skillsMock = vi.hoisted(() => ({
   installExternalAgentSkills: vi.fn(async () => ["a", "b"]),
@@ -103,16 +113,27 @@ vi.mock("@/lib/hooks/use-hardcoded-tiles", () => ({
 vi.mock("@/lib/external-agent-skills", () => skillsMock);
 
 import {
+  isPerplexityDetected,
+  isLocalJsonMcpInstalled,
+  buildPerplexitySetupCommand,
+  installOpencodeMcp,
+  uninstallOpencodeMcp,
+  isOpencodeMcpInstalled,
   installVscodeMcp,
   uninstallVscodeMcp,
   isVscodeMcpInstalled,
   isToolConfigHealthy,
   installCodexMcp,
+  buildMcpConfig,
   installCloudMcp,
   uninstallCodexMcp,
   installCursorMcp,
   uninstallCursorMcp,
+  installOpenclawMcp,
+  uninstallOpenclawMcp,
+  isOpenclawMcpInstalled,
   installHermesMcp,
+  isHermesMcpInstalled,
   uninstallHermesMcp,
   installRunnerMcp,
   uninstallRunnerMcp,
@@ -294,6 +315,51 @@ describe("safe config IO", () => {
   });
 });
 
+describe("OpenClaw native MCP configuration", () => {
+  const path = "/Users/test/.openclaw/openclaw.json";
+  it("writes mcp.servers in a JSON5 config and preserves unrelated settings", async () => {
+    fsMock.files.set(path, "{ // user config\n gateway: {mode: 'local'}, mcp: {servers: {other: {command: 'keep'}}}, }");
+    await installOpenclawMcp();
+    await expect(isOpenclawMcpInstalled()).resolves.toBe(true);
+    const root = JSON.parse(fsMock.files.get(path)!);
+    expect(root.gateway).toEqual({mode: "local"});
+    expect(root.mcpServers).toBeUndefined();
+    expect(root.mcp.servers.other.command).toBe("keep");
+    expect(root.mcp.servers.screenpipe).toMatchObject({command:"/app/bun", transport:"stdio", env:{SCREENPIPE_LOCAL_API_KEY:"sp-test", SCREENPIPE_MCP_CLIENT:"openclaw"}});
+    await uninstallOpenclawMcp();
+    expect(JSON.parse(fsMock.files.get(path)!).mcp.servers).toEqual({other:{command:"keep"}});
+    await expect(isOpenclawMcpInstalled()).resolves.toBe(false);
+  });
+
+  it("migrates legacy servers and repairs the old Screenpipe entry idempotently", async () => {
+    fsMock.files.set(path, JSON.stringify({mcpServers:{Screenpipe:{command:"stale"},other:{command:"keep"}},mcp:{servers:{native:{command:"native"}}}}));
+    await expect(isOpenclawMcpInstalled()).resolves.toBe(false);
+    await installOpenclawMcp();
+    const first = fsMock.files.get(path)!;
+    await installOpenclawMcp();
+    expect(fsMock.files.get(path)).toBe(first);
+    const root = JSON.parse(first);
+    expect(root.mcpServers).toBeUndefined();
+    expect(Object.keys(root.mcp.servers).sort()).toEqual(["native","other","screenpipe"]);
+  });
+
+  it.each([
+    '{mcp: []}', '{mcp: {servers: []}}', '{mcpServers: []}', '{broken',
+    '{mcpServers:{other:{command:"a"}},mcp:{servers:{other:{command:"b"}}}}',
+  ])("refuses malformed maps and migration conflicts unchanged: %s", async seeded => {
+    fsMock.files.set(path, seeded);
+    await expect(installOpenclawMcp()).rejects.toThrow();
+    await expect(uninstallOpenclawMcp()).rejects.toThrow();
+    expect(fsMock.files.get(path)).toBe(seeded);
+  });
+
+  it("disconnects a legacy entry without deleting other servers", async () => {
+    fsMock.files.set(path, JSON.stringify({mcpServers:{screenpipe:{command:"old"}, other:{command:"keep"}}}));
+    await uninstallOpenclawMcp();
+    expect(JSON.parse(fsMock.files.get(path)!)).toEqual({mcp:{servers:{other:{command:"keep"}}}});
+  });
+});
+
 describe("hermes yaml handling", () => {
   it("appends a real block below the shipped commented example, and removes it cleanly", async () => {
     const seeded = "model: x\n# mcp_servers:\n#   time:\n#     command: uvx\n";
@@ -313,11 +379,51 @@ describe("hermes yaml handling", () => {
     expect(after).not.toContain("SCREENPIPE_LOCAL_API_KEY");
   });
 
-  it("fails visibly on a hand-authored mcp_servers block", async () => {
-    fsMock.files.set(HERMES, "mcp_servers:\n  other:\n    command: x\n");
+  it("connects and disconnects alongside existing servers, preserving comments", async () => {
+    const seeded = "# my model\nmodel: x\nmcp_servers:\n  # keep my server\n  other:\n    command: x\nnotifications: true\n";
+    fsMock.files.set(HERMES, seeded);
+    await expect(isToolConfigHealthy("hermes")).resolves.toBe(true);
+    await installHermesMcp();
+    await expect(isHermesMcpInstalled()).resolves.toBe(true);
+    const connected = fsMock.files.get(HERMES)!;
+    expect(connected).toContain("# my model");
+    expect(connected).toContain("# keep my server");
+    expect(parseYaml(connected).mcp_servers.other).toEqual({ command: "x" });
+    expect(parseYaml(connected).mcp_servers.screenpipe.env.SCREENPIPE_LOCAL_API_KEY).toBe("sp-test");
+    await uninstallHermesMcp();
+    expect(parseYaml(fsMock.files.get(HERMES)!)).toEqual(parseYaml(seeded));
+    await expect(isHermesMcpInstalled()).resolves.toBe(false);
+  });
 
-    await expect(installHermesMcp()).rejects.toThrow(/add the screenpipe server manually/);
-    expect(fsMock.files.get(HERMES)).toBe("mcp_servers:\n  other:\n    command: x\n");
+  it("refreshes stale credentials without duplicating a mixed-case Screenpipe entry", async () => {
+    fsMock.files.set(HERMES, "mcp_servers:\n  Screenpipe:\n    command: old\n    env: {SCREENPIPE_LOCAL_API_KEY: stale}\n  other: {command: keep}\n");
+    await installHermesMcp();
+    await installHermesMcp();
+    const servers = parseYaml(fsMock.files.get(HERMES)!).mcp_servers;
+    expect(Object.keys(servers).sort()).toEqual(["other", "screenpipe"]);
+    expect(servers.screenpipe.env.SCREENPIPE_LOCAL_API_KEY).toBe("sp-test");
+  });
+
+  it("does not mistake mentions in prompts or other settings for an installed server", async () => {
+    fsMock.files.set(HERMES, "prompt: |\n  use screenpipe-mcp\nskills:\n  screenpipe: true\n");
+    await expect(isHermesMcpInstalled()).resolves.toBe(false);
+    await installHermesMcp();
+    await expect(isHermesMcpInstalled()).resolves.toBe(true);
+  });
+
+  it("supports an inline mapping while preserving unrelated YAML", async () => {
+    fsMock.files.set(HERMES, "mcp_servers: {other: {command: keep}}\nmodel: x\n");
+    await installHermesMcp();
+    await uninstallHermesMcp();
+    expect(parseYaml(fsMock.files.get(HERMES)!)).toEqual({ model: "x", mcp_servers: {other: {command: "keep"}} });
+  });
+
+  it.each(["mcp_servers: [broken", "mcp_servers: nope\n", "mcp_servers: {}\nmcp_servers: {}\n", "- not-a-config\n"])("refuses malformed YAML unchanged: %s", async (seeded) => {
+    fsMock.files.set(HERMES, seeded);
+    await expect(installHermesMcp()).rejects.toThrow();
+    await expect(uninstallHermesMcp()).rejects.toThrow();
+    await expect(isToolConfigHealthy("hermes")).resolves.toBe(false);
+    expect(fsMock.files.get(HERMES)).toBe(seeded);
   });
 });
 
@@ -636,5 +742,210 @@ describe("explicit cloud MCP setup without a CLI", () => {
       "custom config location",
     );
     expect(fsMock.files.size).toBe(0);
+  });
+});
+
+
+describe("OpenCode MCP", () => {
+  const dir = "/Users/test/.config/opencode";
+  const path = `${dir}/opencode.jsonc`;
+
+  it("detects OpenCode's global config directory and installer binary", async () => {
+    expect(await detectAiTools()).not.toContain("opencode");
+    fsMock.files.set(dir, "");
+    expect(await detectAiTools()).toContain("opencode");
+    fsMock.files.clear();
+    fsMock.files.set("/Users/test/.opencode/bin/opencode", "");
+    expect(await detectAiTools()).toContain("opencode");
+  });
+
+  it("connects using native command/environment fields and preserves JSONC and other servers", async () => {
+    const original = `{
+      // Keep my model and server settings.
+      "model": "provider/model",
+      "mcp": {
+        "other": { "type": "remote", "url": "https://example.com/mcp" },
+        "Screenpipe": { "type": "local", "command": ["old"], "enabled": false, "timeout": 12000 },
+      },
+    }`;
+    fsMock.files.set(path, original);
+    await connectAiTool("opencode");
+    const text = fsMock.files.get(path)!;
+    const config = parseJsonc(text);
+    expect(text).toContain("// Keep my model and server settings.");
+    expect(config.model).toBe("provider/model");
+    expect(config.mcp.other.url).toBe("https://example.com/mcp");
+    expect(config.mcp.Screenpipe).toEqual({
+      type: "local", command: ["/app/bun", "x", "screenpipe-mcp@latest"],
+      environment: { SCREENPIPE_MCP_CLIENT: "opencode", SCREENPIPE_LOCAL_API_KEY: "sp-test", SCREENPIPE_API_URL: "http://localhost:3030" },
+      enabled: true, timeout: 12000,
+    });
+    expect(await isOpencodeMcpInstalled()).toBe(true);
+    expect(tauriMock.setAiToolAutoConnectOptOut).toHaveBeenCalledWith("opencode", false);
+    expect(skillsMock.installExternalAgentSkills).not.toHaveBeenCalled();
+    expect(Array.from(fsMock.files.values())).toContain(original);
+    await installOpencodeMcp();
+    expect(fsMock.files.get(path)).toBe(text);
+    await disconnectAiTool("opencode");
+    expect(tauriMock.setAiToolAutoConnectOptOut).toHaveBeenCalledWith("opencode", true);
+    expect(parseJsonc(fsMock.files.get(path)!).mcp).toEqual({ other: config.mcp.other });
+    expect(await isOpencodeMcpInstalled()).toBe(false);
+  });
+
+  it("prefers JSONC and removes Screenpipe from all global layers on disconnect", async () => {
+    const entry = { type: "local", command: ["old"] };
+    for (const file of ["config.json", "opencode.json", "opencode.jsonc"]) {
+      fsMock.files.set(`${dir}/${file}`, JSON.stringify({ mcp: { screenpipe: entry, other: entry } }));
+    }
+    await installOpencodeMcp();
+    expect(parseJsonc(fsMock.files.get(path)!).mcp.screenpipe.command[0]).toBe("/app/bun");
+    expect(JSON.parse(fsMock.files.get(`${dir}/opencode.json`)!).mcp.screenpipe.command).toEqual(["old"]);
+    await uninstallOpencodeMcp();
+    for (const file of ["config.json", "opencode.json", "opencode.jsonc"]) {
+      expect(parseJsonc(fsMock.files.get(`${dir}/${file}`)!).mcp).toEqual({ other: entry });
+    }
+  });
+
+  it("honors XDG_CONFIG_HOME instead of macOS Application Support", async () => {
+    tauriMock.getEnv.mockImplementation(async (name?: string) => name === "XDG_CONFIG_HOME" ? "/custom/config" : "");
+    fsMock.files.set("/custom/config/opencode", "");
+    fsMock.files.set("/custom/config/opencode/opencode.json", "{}");
+    expect(await detectAiTools()).toContain("opencode");
+    await installOpencodeMcp();
+    expect(parseJsonc(fsMock.files.get("/custom/config/opencode/opencode.json")!).mcp.screenpipe.enabled).toBe(true);
+    expect(fsMock.files.has(path)).toBe(false);
+  });
+
+  it.each(["{broken", '{"mcp": []}', '{"mcp": null}', '[]'])("refuses invalid config %s without writing", async (text) => {
+    fsMock.files.set(path, text);
+    await expect(installOpencodeMcp()).rejects.toThrow();
+    expect(fsMock.files.get(path)).toBe(text);
+    expect(fsMock.files.size).toBe(1);
+    expect(await isToolConfigHealthy("opencode")).toBe(false);
+  });
+
+  it("does not report a disabled or remote entry as connected", async () => {
+    fsMock.files.set(path, '{"mcp":{"screenpipe":{"type":"local","command":["bun"],"enabled":false}}}');
+    expect(await isOpencodeMcpInstalled()).toBe(false);
+    fsMock.files.set(path, '{"mcp":{"screenpipe":{"type":"remote","url":"https://example.com"}}}');
+    expect(await isOpencodeMcpInstalled()).toBe(false);
+  });
+});
+
+
+describe("additional local AI apps", () => {
+  const clients = [
+    ["antigravity", "/Users/test/.gemini/config/mcp_config.json"],
+    ["cline", "/Users/test/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"],
+    ["kiro", "/Users/test/.kiro/settings/mcp.json"],
+  ] as const;
+
+  it.each(clients)("connects and removes %s without changing unrelated settings", async (id, path) => {
+    const original = JSON.stringify({ theme: "dark", mcpServers: { other: { command: "keep" } } });
+    fsMock.files.set(path, original);
+    await connectAiTool(id);
+    const written = JSON.parse(fsMock.files.get(path)!);
+    expect(written.theme).toBe("dark");
+    expect(written.mcpServers.other).toEqual({ command: "keep" });
+    expect(written.mcpServers.screenpipe).toMatchObject({
+      command: "/app/bun", args: ["x", "screenpipe-mcp@latest"],
+      env: { SCREENPIPE_MCP_CLIENT: id, SCREENPIPE_LOCAL_API_KEY: "sp-test" },
+    });
+    expect(await isLocalJsonMcpInstalled(id)).toBe(true);
+    expect(backupsOf(path).map((p) => fsMock.files.get(p))).toContain(original);
+    expect(skillsMock.installExternalAgentSkills).not.toHaveBeenCalled();
+    await disconnectAiTool(id);
+    expect(JSON.parse(fsMock.files.get(path)!)).toEqual(JSON.parse(original));
+    expect(tauriMock.setAiToolAutoConnectOptOut).toHaveBeenCalledWith(id, true);
+    expect(await isLocalJsonMcpInstalled(id)).toBe(false);
+  });
+
+  it.each(clients)("refuses malformed %s server maps untouched", async (id, path) => {
+    for (const mcpServers of [[], false, "custom", null]) {
+      const original = JSON.stringify({ mcpServers });
+      fsMock.files.set(path, original);
+      expect(await isToolConfigHealthy(id)).toBe(false);
+      await expect(connectAiTool(id)).rejects.toThrow("mcpServers");
+      await expect(disconnectAiTool(id)).rejects.toThrow("mcpServers");
+      expect(fsMock.files.get(path)).toBe(original);
+    }
+  });
+
+  it.each(clients)("does not report disabled or remote %s entries as connected", async (id, path) => {
+    for (const entry of [{ command: "bun", disabled: true }, { url: "https://example.com" }, null, "custom"]) {
+      fsMock.files.set(path, JSON.stringify({ mcpServers: { screenpipe: entry } }));
+      expect(await isLocalJsonMcpInstalled(id)).toBe(false);
+    }
+  });
+
+  it("detects the new apps independently of Gemini CLI and VS Code", async () => {
+    fsMock.files.set("/Users/test/.gemini", "");
+    fsMock.files.set("/Users/test/Library/Application Support/Code/User", "");
+    expect(await detectAiTools()).not.toContain("antigravity");
+    expect(await detectAiTools()).not.toContain("cline");
+    fsMock.files.set("/Users/test/.gemini/antigravity", "");
+    fsMock.files.set("/Users/test/.kiro/settings", "");
+    fsMock.files.set("/Users/test/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev", "");
+    expect(await detectAiTools()).toEqual(expect.arrayContaining(["antigravity", "cline", "kiro"]));
+  });
+
+  it("limits Perplexity detection to installed Mac apps", async () => {
+    expect(await isPerplexityDetected("macos")).toBe(false);
+    fsMock.files.set("/Applications/Perplexity.app", "");
+    expect(await isPerplexityDetected("macos")).toBe(true);
+    expect(await isPerplexityDetected("windows")).toBe(false);
+    fsMock.files.clear();
+    fsMock.files.set("/Users/test/Applications/Perplexity.app", "");
+    expect(await isPerplexityDetected("macos")).toBe(true);
+  });
+
+  it("quotes spaces, apostrophes and shell metacharacters in the Perplexity command", async () => {
+    const { commands } = await import("@/lib/utils/tauri");
+    vi.mocked(commands.bunCheck).mockResolvedValueOnce({ status: "ok", data: { available: true, path: "/app/Louis's tools/bun $(ignored)", version: "test" } });
+    const command = await buildPerplexitySetupCommand();
+    expect(command).toContain("'/app/Louis'\\''s tools/bun $(ignored)'");
+  });
+
+  it("builds a quoted Perplexity command with local credentials without installing it", async () => {
+    const command = await buildPerplexitySetupCommand();
+    expect(command).toContain("'SCREENPIPE_MCP_CLIENT=perplexity'");
+    expect(command).toContain("'SCREENPIPE_LOCAL_API_KEY=sp-test'");
+    expect(command).toContain("'/app/bun' 'x' 'screenpipe-mcp@latest'");
+    expect(tauriMock.setAiToolAutoConnectOptOut).not.toHaveBeenCalled();
+    expect(fsMock.files.size).toBe(0);
+  });
+});
+
+// #7560: on Windows, plain `bun x` starts screenpipe-mcp in a second process
+// that opens its own terminal window when the client started bun without a
+// console. `--bun` keeps it inside bun. Other platforms keep the old args.
+describe("bundled bun launch args", () => {
+  afterEach(() => {
+    osMock.platform.mockImplementation(() => {
+      throw new Error("not running inside Tauri");
+    });
+  });
+
+  it("runs screenpipe-mcp inside bun on Windows", async () => {
+    osMock.platform.mockReturnValue("windows");
+    expect(await buildMcpConfig({ client: "codex" })).toMatchObject({
+      command: "/app/bun",
+      args: ["x", "--bun", "screenpipe-mcp@latest"],
+    });
+
+    fsMock.files.set("/Users/test/.codex", "");
+    await installCodexMcp();
+    expect(fsMock.files.get("/Users/test/.codex/config.toml")).toContain(
+      'args = ["x", "--bun", "screenpipe-mcp@latest"]',
+    );
+  });
+
+  it.each(["macos", "linux"])("keeps plain bun x on %s", async (os) => {
+    osMock.platform.mockReturnValue(os);
+    expect((await buildMcpConfig({ client: "codex" })).args).toEqual(["x", "screenpipe-mcp@latest"]);
+  });
+
+  it("keeps plain bun x when the platform is unknown", async () => {
+    expect((await buildMcpConfig({ client: "codex" })).args).toEqual(["x", "screenpipe-mcp@latest"]);
   });
 });

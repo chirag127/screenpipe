@@ -217,6 +217,7 @@
       "crate": "screenpipe-engine",
       "files": [
         "src/recording_config.rs",
+        "src/recording_detail.rs",
         "src/schedule_monitor.rs",
         "src/sleep_monitor.rs",
         "src/health_identity.rs",
@@ -307,6 +308,7 @@
       "crate": "screenpipe-engine",
       "files": [
         "src/activity_ledger.rs",
+        "src/agent_chats.rs",
         "src/agent_profile.rs",
         "src/agent_skills.rs",
         "src/auth_key.rs",
@@ -316,8 +318,10 @@
         "src/meeting_summary/finalizer.rs",
         "src/meeting_summary/notes.rs",
         "src/pipe_stream.rs",
+        "src/recording_stream.rs",
         "src/routes/activity_summary.rs",
         "src/routes/activity_summary_key_text_tests.rs",
+        "src/routes/activity_summary_hybrid_tests.rs",
         "src/routes/activity_ledger.rs",
         "src/routes/artifacts.rs",
         "src/routes/connect_broker.rs",
@@ -331,12 +335,14 @@
         "src/routes/meetings.rs",
         "src/routes/memories.rs",
         "src/routes/pipe_store.rs",
+        "src/routes/privacy_release.rs",
         "src/routes/request_origin.rs",
         "src/routes/response_format.rs",
         "src/routes/retranscribe.rs",
         "src/routes/search.rs",
         "src/routes/semantic.rs",
         "src/routes/speakers.rs",
+        "src/routes/starred.rs",
         "src/routes/streaming.rs",
         "src/routes/structured_outputs.rs",
         "src/routes/time.rs",
@@ -345,6 +351,7 @@
         "src/search_only.rs",
         "src/server.rs",
         "tests/router_contract_test.rs",
+        "tests/storage_compaction_api.rs",
         "tests/tags_test.rs",
         "tests/transcribe_test.rs",
         "tests/websockets_test.rs"
@@ -373,9 +380,10 @@
     },
     {
       "id": "engine-local-api-search-integration",
-      "label": "Engine local API search route over indexed DB data",
+      "label": "Engine local search over indexed DB data",
       "crate": "screenpipe-engine",
       "files": [
+        "tests/cli_search_storage.rs",
         "tests/endpoint_test.rs"
       ],
       "platforms": [
@@ -393,7 +401,7 @@
       "criticality": "high",
       "confidence": "strong",
       "kind": "integration",
-      "notes": "Active /search route test builds an audio-disabled router, seeds captured-screen-shaped OCR data into an in-memory DB, and asserts the HTTP response and pagination."
+      "notes": "Active /search route tests seed captured-screen-shaped OCR data into an in-memory DB and assert the HTTP response and pagination. CLI tests search sealed hybrid and legacy histories in text and JSON, and verify missing-history and descriptor diagnostics."
     },
     {
       "id": "engine-db-recovery-cli",
@@ -444,7 +452,7 @@
       "criticality": "medium",
       "confidence": "conditional",
       "kind": "unit",
-      "notes": "Platform focus-tracker parsing/helpers. These files are cfg-gated and only execute on their target OS."
+      "notes": "Platform focus-tracker parsing/helpers. These files are cfg-gated and only execute on their target OS. The separately invoked harness=false tests/native_multi_monitor.rs acceptance is documented in scripts/native-test-fixtures/macos/README.md and is not counted as an automatic Rust test block."
     },
     {
       "id": "engine-meeting-privacy-sync",
@@ -472,6 +480,7 @@
         "src/drm_detector.rs",
         "src/external_memory_sync.rs",
         "src/live_views.rs",
+        "src/mcp_call.rs",
         "src/mcp_servers_api.rs",
         "src/meeting_export.rs",
         "src/pipe_store.rs",
@@ -574,11 +583,14 @@
       "crate": "screenpipe-engine",
       "files": [
         "src/analytics.rs",
+        "src/resource_summary.rs",
         "src/crash_log.rs",
         "src/piggyback_telemetry.rs",
         "src/recording_coverage.rs",
         "src/resource_monitor.rs",
-        "src/telemetry_context.rs"
+        "src/telemetry_context.rs",
+        "src/telemetry_reporting.rs",
+        "src/telemetry_tasks.rs"
       ],
       "platforms": [
         "windows",
@@ -630,6 +642,7 @@
       "label": "Database OCR/accessibility search indexing",
       "crate": "screenpipe-db",
       "files": [
+        "src/db/starred.rs",
         "src/text_normalizer.rs",
         "src/text_similarity.rs",
         "tests/accessibility_late_materialization_test.rs",
@@ -674,6 +687,8 @@
         "src/db/activity_ledger.rs",
         "src/db/feedback.rs",
         "src/db/maintenance.rs",
+        "src/db/planner_stats_tests.rs",
+        "src/db/semantic.rs",
         "src/db/setup.rs",
         "src/db/source_identity.rs",
         "src/db/tests.rs",
@@ -682,6 +697,7 @@
         "src/storage/bulk/elements/lifecycle.rs",
         "src/storage/diagnostics.rs",
         "src/storage/lifecycle.rs",
+        "src/storage/mod.rs",
         "src/storage/parity.rs",
         "src/storage/reclaim.rs",
         "src/storage/schema.rs",
@@ -702,6 +718,8 @@
         "tests/outputs_saf_test.rs",
         "tests/range_export_frame_sources_test.rs",
         "tests/semantic_storage_test.rs",
+        "tests/snapshot_compaction_test.rs",
+        "tests/storage_compaction.rs",
         "tests/storage_staging_drain.rs",
         "tests/suggestions_frames_table_test.rs",
         "tests/timeline_frameless_audio_test.rs",
@@ -737,10 +755,12 @@
         "src/failpoint_vfs.rs",
         "src/recovery.rs",
         "src/sqlite_error.rs",
+        "src/storage/read_schema.rs",
         "src/storage/reader.rs",
         "tests/cancellable_query_test.rs",
         "tests/cancellation_performance_bench.rs",
         "tests/close_severs_connections_test.rs",
+        "tests/physical_disk_full_vm_test.rs",
         "tests/hybrid_recovery.rs",
         "tests/memory_pressure_test.rs",
         "tests/multi_pool_wal_parity_test.rs",
@@ -773,7 +793,9 @@
       "crate": "screenpipe-db",
       "files": [
         "tests/audio_duplicate_test.rs",
+        "tests/continuous_audio_recall_test.rs",
         "tests/audio_search_speaker_join_test.rs",
+        "tests/audio_segment_search_test.rs",
         "tests/chunk_outcome_test.rs",
         "tests/meeting_context_test.rs",
         "tests/meeting_end_generation_test.rs",
@@ -785,6 +807,7 @@
         "tests/speaker_benchmark.rs",
         "tests/speaker_delete_test.rs",
         "tests/speaker_reassignment_test.rs",
+        "tests/speaker_identity_eval.rs",
         "tests/timeline_live_meeting_index_test.rs",
         "tests/timeline_live_meeting_test.rs",
         "tests/untranscribed_chunks_test.rs"
@@ -857,6 +880,7 @@
         "src/transcription/engine.rs",
         "src/transcription/handle_new_transcript.rs",
         "src/transcription/openai_compatible/batch.rs",
+        "src/transcription/text_utils.rs",
         "src/transcription/transcription_result.rs",
         "src/transcription/whisper/batch.rs",
         "src/transcription/whisper/detect_language.rs",
@@ -922,6 +946,7 @@
         "src/core/process_tap/counters.rs",
         "src/core/source_buffer.rs",
         "src/core/stream.rs",
+        "src/core/vpio_process.rs",
         "src/device/device_manager.rs",
         "src/idle_detector.rs",
         "src/lib.rs",
@@ -1009,6 +1034,8 @@
         "tests/dedup_benchmark/scenarios.rs",
         "tests/dedup_benchmark/simulation.rs",
         "tests/overlap_dedup_test.rs",
+        "tests/continuous_recall_test.rs",
+        "tests/continuous_recall_stress_test.rs",
         "tests/speaker_identification.rs",
         "tests/speaker_identity_gate_real_audio_test.rs",
         "tests/speaker_identity_gate_test.rs"
@@ -1035,6 +1062,30 @@
       "notes": "Meeting streaming config/controller logic, speaker embedding state, cross-device dedupe simulations, and overlap cleanup coverage."
     },
     {
+      "id": "audio-min-speech-ratio-gate",
+      "label": "Disabled-audio speech ratio gate",
+      "crate": "screenpipe-audio",
+      "files": [
+        "tests/vad_min_speech_ratio_gate_test.rs"
+      ],
+      "platforms": [
+        "windows",
+        "macos",
+        "linux"
+      ],
+      "layers": [
+        "audio",
+        "transcription"
+      ],
+      "flows": [
+        "audio-record-transcribe"
+      ],
+      "criticality": "high",
+      "confidence": "partial",
+      "kind": "integration",
+      "notes": "Synthetic VAD input verifies that a minimum speech ratio of one rejects even a fully spoken chunk and emits no segments. Does not exercise physical devices or live model inference."
+    },
+    {
       "id": "audio-pipeline-benchmarks",
       "label": "Audio pipeline benchmark and quality probes",
       "crate": "screenpipe-audio",
@@ -1046,7 +1097,8 @@
         "tests/audio_pipeline_benchmark/pipeline_benchmark.rs",
         "tests/audio_pipeline_benchmark/quality_regression.rs",
         "tests/audio_pipeline_benchmark/smart_mode_benchmark.rs",
-        "tests/audio_pipeline_benchmark/vad_benchmark.rs"
+        "tests/audio_pipeline_benchmark/vad_benchmark.rs",
+        "tests/vad_frame_continuity_test.rs"
       ],
       "platforms": [
         "windows",
@@ -1066,7 +1118,7 @@
       "criticality": "medium",
       "confidence": "partial",
       "kind": "benchmark",
-      "notes": "Benchmark-backed regression probes for VAD, smart mode, meeting audio, quality, cross-device, and end-to-end pipeline timing."
+      "notes": "Benchmark-backed regression probes for VAD, smart mode, meeting audio, quality, cross-device, and end-to-end pipeline timing. Native-window continuity, valid 16 kHz fallback frames and partial-tail regression tests; optional real-model speech-fixture timing is ignored by default."
     },
     {
       "id": "audio-models-filtering",
@@ -1111,6 +1163,12 @@
         "src/monitor.rs",
         "src/ocr_cache.rs",
         "src/snapshot_writer.rs",
+        "src/screenshot_privacy.rs",
+        "src/screenshot_privacy/scene.rs",
+        "src/screenshot_privacy/macos.rs",
+        "src/screenshot_privacy/stream.rs",
+        "src/screenshot_rate.rs",
+        "src/screenshot_privacy/windows.rs",
         "src/utils.rs",
         "tests/capture_error_test.rs",
         "tests/capture_retry_test.rs",
@@ -1173,6 +1231,8 @@
       "crate": "screenpipe-screen",
       "files": [
         "src/monitor/linux_portal.rs",
+        "src/monitor/linux_portal_dbus_tests.rs",
+        "src/monitor/linux_portal_token.rs",
         "src/monitor/linux_wayland.rs",
         "src/monitor/macos.rs",
         "src/monitor/windows.rs",
@@ -1223,6 +1283,7 @@
       "crate": "screenpipe-screen",
       "files": [
         "src/microsoft.rs",
+        "src/ocr_worker.rs",
         "tests/windows_vision_test.rs"
       ],
       "platforms": [
@@ -1238,7 +1299,7 @@
       "criticality": "high",
       "confidence": "partial",
       "kind": "integration",
-      "notes": "Windows OCR fixture coverage plus an ignored continuous-capture probe that requires a live desktop."
+      "notes": "Windows OCR fixture and STA-pool regression tests, portable bounded-worker tests, plus an ignored continuous-capture probe that requires a live desktop. Native OCR tests require an installed English recognizer."
     },
     {
       "id": "screen-custom-ocr",
@@ -1339,6 +1400,9 @@
         "src/platform/macos_click_attribution_e2e.rs",
         "src/platform/macos_click_attribution_eval.rs",
         "src/platform/macos.rs",
+        "src/platform/macos/clipboard_delivery.rs",
+        "src/platform/macos/input_focus.rs",
+        "src/platform/macos/text_buffer.rs",
         "src/tree/macos.rs",
         "src/tree/macos_lines.rs",
         "tests/e2e_obsidian.rs",

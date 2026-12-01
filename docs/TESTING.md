@@ -113,6 +113,9 @@ commits: `28e5c247`
 - [ ] **resolution change (e.g., clamshell mode)** — closing MacBook lid with external monitor. recording continues on external.
 - [ ] **queue stats after unplug** — check logs. no queue stats for disconnected monitor after disconnect.
 - [ ] **Monitor defaults and CLI overrides** — Fresh installs enable all monitors on every device tier. Verify that saved monitor choices are preserved, `--use-all-monitors` enables all monitors, and `--monitor-id` records only the selected monitors. (`bd5b94328`)
+- [ ] **Linux Wayland: portal approval survives restart** - On KDE Plasma or GNOME (Wayland) with 2+ monitors, start screenpipe with no `~/.screenpipe/wayland-screencast-restore-token`, pick each monitor individually in the share dialog. Log shows `Wayland portal capture started for N monitor(s)` and the token file exists with mode `0600`. Quit and relaunch (and log out and in): no dialog appears and capture starts again.
+- [ ] **Linux Wayland: unusable selection re-prompts** - Delete the token file, start screenpipe, and pick "Share full Workspace" on KDE. Log shows `pick individual screens (not the full workspace)`, the token file is removed, and the next retry (about 60s) shows the dialog again instead of failing silently every minute.
+- [ ] **Linux Wayland: identical monitors map by connector** - With 2+ monitors of the same resolution on KDE, each screen's frames land on the matching monitor in the timeline (portal `mapping_id`, for example `HDMI-A-1`, is matched to the monitor name).
 
 ### 4. audio device handling
 
@@ -242,6 +245,7 @@ commits: `6dd5d98e`, `831ad258`
 - [ ] **identical frames skipped** — check logs for hash match frequency on idle monitors. should be >80% skip rate.
 - [ ] **ultrawide monitor (3440x1440+)** — OCR works correctly. no distortion in change detection. text at edges is captured.
 - [ ] **4K monitor** — OCR works. frame comparison doesn't timeout or spike CPU.
+- [ ] **OCR reads full-size frames on wide displays (macOS)** — On a display wider than 1920 points with default settings (`balanced`), open a terminal with small text and search for a word from it: OCR finds it. Stored JPEGs stay at the `videoQuality` width (1920 for `balanced`), and meeting HD video width is unchanged. With `balanced`, `--capture-max-width 1920` restores the old capture size and cost. Capture width must never be derived from `videoQuality` (#7393).
 - [ ] **high refresh rate (120Hz+)** — app respects its own FPS setting (0.5 default), not the display refresh rate.
 - [ ] **very fast content changes** — scroll quickly through a document. OCR captures content, no crashes from buffer overflows.
 - [ ] **corrupt pixel buffer** — sck-rs handles corrupt ScreenCaptureKit buffers gracefully (no SIGABRT). fixed in `831ad258`.
@@ -298,13 +302,13 @@ commits: `d9d43d31`, `620c89a5`, `14acf6f0`
 
 commits: `94531265`, `d794176a`, `9070639c`, `0378cab1`, `4a3313d3`, `7ffdd4f1`, `1b36f62d`
 
-- [ ] **Quit keeps search available (default On)** — preserve the existing recording-aware Quit / Minimize to Tray / Cancel dialog for tray, dock, and Cmd+Q. Cancel changes nothing; Minimize retains recording and the tray. Confirmed Quit stops screen/audio/UI capture, destroys webviews, and hides the tray and dock. A saved-history request still succeeds through the same API; attempts to start capture or workflows fail. Reopen into the same PID with capture paused and the tray restored, then explicitly resume. Repeat after sleep/wake and an update restart. Check idle CPU/memory and that recording devices and child agents are released.
+- [ ] **Quit keeps search available (default On)** — preserve the existing recording-aware Quit / Minimize to Tray / Cancel dialog for tray, dock, and Cmd+Q. Cancel changes nothing; Minimize retains recording and the tray. Confirmed Quit stops screen/audio/UI capture, destroys webviews, and hides the tray and dock. A saved-history request still succeeds through the same API; attempts to start capture or workflows fail. Manually reopen into the same PID: restore the tray and resume recording without a separate Start action. A later Stop or Quit must win over pending resume. Ordinary window opens must not undo a pause made through recording controls. Repeat after sleep/wake and an update restart. Check idle CPU/memory and that recording devices and child agents are released.
 - [ ] **clean quit via tray (Keep search available after quitting Off)** — right-click tray → Quit. all processes terminate. no orphaned ffmpeg/bun processes. Explicit Off survives restart; OS logout/shutdown exits regardless of the setting.
 - [ ] **clean quit via dock** — right-click dock → Quit. same as above.
 - [ ] **clean quit via Cmd+Q** — same verification.
 - [ ] **force quit recovery** — force quit app. relaunch. database is intact. recording resumes.
 - [ ] **sleep/wake** — close laptop lid, wait 10s, open. recording resumes within 5s. no crash (`9070639c`).
-- [ ] **restart app** — settings and recording authorization are preserved. A search-only updater restart restores hidden UI and paused capture; reopening does not authorize recording. Failed shutdown defers the update, and the originating cause survives in the collected/redacted support report. If Quit cannot safely retain search, it falls back to a full exit.
+- [ ] **restart app** — settings and recording authorization are preserved. A search-only updater restart restores hidden UI and paused capture; every transition to the normal app uses normal recording startup. An updater launch with the UI open must clear a legacy Quit pause, including persisted `restart_pending: true`. Reopening also recovers a missing or unhealthy retained server. OS login after Quit stays in background search mode until the app is opened. Failed shutdown defers the update, and the originating cause survives in the collected/redacted support report, as must a failure to resume on reopening. If Quit cannot safely retain search, it falls back to a full exit.
 - [ ] **Cross-platform autorelease pool** — Verify that Windows and Linux builds compile and run without issues related to macOS-specific autorelease pool calls. (`851b3037c`)
 - [ ] **Main thread safety (macOS)** — Verify that tray icon operations, space monitoring, and frontmost app restoration are dispatched to the main thread to prevent crashes. (`ac46aa437`, `418826dfa`, `274826dfa`)
 - [ ] **ObjC memory management (macOS)** — Verify that all ObjC operations are wrapped in scoped autorelease pools and objects are retained in async callbacks to prevent use-after-free or SIGSEGV crashes. (`4cb9850f7`, `c49350df0`, `139500d52`)

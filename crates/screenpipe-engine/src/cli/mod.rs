@@ -19,6 +19,7 @@ pub mod presets;
 pub mod profile;
 pub mod search;
 pub mod service;
+pub mod starred;
 pub mod status;
 pub(crate) mod store_file;
 pub mod survey;
@@ -243,6 +244,13 @@ pub enum Command {
     /// (no daemon required — opens `~/.screenpipe/db.sqlite` read-side
     /// via WAL while sp may be writing).
     Search(SearchArgs),
+    /// Mark, list or edit important work intervals through the running engine.
+    Star {
+        #[command(subcommand)]
+        subcommand: starred::StarCommand,
+        #[arg(long, default_value_t = 3030)]
+        port: u16,
+    },
 
     /// Enterprise: query teammates' screen + audio history via
     /// `screenpi.pe/api/enterprise/v1/*`. Admin-only — needs a
@@ -526,12 +534,16 @@ pub struct RecordArgs {
 
     /// Enable the async PII reconciliation worker. Runs a background
     /// task after capture that OVERWRITES PII in the source columns
-    /// of ocr_text, audio_transcriptions, frames.accessibility_text,
+    /// of ocr_text, frames.accessibility_text,
     /// ui_events.text_content, and elements.text. Raw secrets are
     /// gone after the worker processes the row. Off by default —
     /// capture path is unaffected either way.
     #[arg(long, default_value_t = false)]
     pub async_pii_redaction: bool,
+
+    /// Wait for AI privacy processing before reads and sync. Off by default.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub require_pii_completion: bool,
 
     /// Strip secrets from coding-agent (pi) session logs at rest. A
     /// background worker runs a secrets-only regex scrub over idle
@@ -562,7 +574,8 @@ pub struct RecordArgs {
     /// Which PII classes the AI redaction workers rewrite when enabled.
     /// Comma-separated canonical labels: secret, person, email, phone,
     /// address, sensitive, url, company, repo, handle, channel, id,
-    /// date. Also accepts fine-grained structured-ID sub-types handled by
+    /// date, dollar_amount (explicit $ / USD amounts, text only).
+    /// Also accepts fine-grained structured-ID sub-types handled by
     /// the deterministic detector: us_ssn, credit_card, iban, spain_dni,
     /// brazil_cpf, india_aadhaar, canada_sin, imei (enable one without
     /// turning on the whole `id` class). `secret` is always included
@@ -573,7 +586,7 @@ pub struct RecordArgs {
     /// WHICH columns the redaction worker scrubs (comma-separated stable
     /// keys; orthogonal to --pii-redaction-labels which picks categories).
     /// Keys: accessibility_text, accessibility_tree, window_name,
-    /// browser_url, audio_transcription, ui_text_content, ui_element_value,
+    /// browser_url, ui_text_content, ui_element_value,
     /// ui_window_title, ui_element_name, ui_element_description,
     /// ui_element_ancestors, element_text, element_properties,
     /// a11y_url_field. The list is exact (key present → on, absent → off);
@@ -587,7 +600,7 @@ pub struct RecordArgs {
     #[arg(
         long,
         value_delimiter = ',',
-        default_value = "accessibility_text,accessibility_tree,window_name,audio_transcription,ui_text_content,ui_element_value,ui_window_title,ui_element_ancestors,element_text,element_properties"
+        default_value = "accessibility_text,accessibility_tree,window_name,ui_text_content,ui_element_value,ui_window_title,ui_element_ancestors,element_text,element_properties"
     )]
     pub pii_redaction_columns: Vec<String>,
 
@@ -612,6 +625,12 @@ pub struct RecordArgs {
     /// Disable screenshot pixels/JPEG/OCR while keeping accessibility-tree capture
     #[arg(long, default_value_t = false)]
     pub disable_screenshots: bool,
+
+    /// Black out pixels outside the focused window area, keeping image dimensions.
+    /// False keeps desktop context. Missing focus/bounds suppresses screenshots.
+    #[arg(long, action = ArgAction::Set, num_args = 0..=1,
+        default_value_t = false, default_missing_value = "true")]
+    pub focused_window_screenshots: bool,
 
     /// Select structured app context: off, memory, automation, or both.
     /// Memory builds compact context for retrieval and pipes; automation keeps
@@ -639,6 +658,7 @@ pub struct RecordArgs {
     /// scope to one window of one app (e.g. `Slack::#hr`). `::title` matches
     /// any app whose focused window title contains `title`. `App::` blocks
     /// the entire app (equivalent to bare `App`).
+    /// Removes the same patterns from saved includes unless --included-windows is also supplied.
     #[arg(long)]
     pub ignored_windows: Vec<String>,
 
@@ -646,6 +666,7 @@ pub struct RecordArgs {
     /// (`App::Title`) create a per-app whitelist; other apps remain
     /// unaffected. Unscoped entries keep the legacy "must match app or
     /// title" global-include semantics.
+    /// Removes the same patterns from saved ignores unless --ignored-windows is also supplied.
     #[arg(long)]
     pub included_windows: Vec<String>,
 
@@ -703,6 +724,17 @@ pub struct RecordArgs {
     #[arg(long, default_value = "balanced")]
     pub video_quality: String,
 
+    /// Screen history detail: adaptive capture cost, or a fixed sampling preset.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "low_impact", "balanced", "more_detail"])]
+    pub recording_detail: String,
+    /// Max width in pixels of the macOS screen capture that OCR reads.
+    /// 0 = native; nonzero values below 1280 are raised to 1280. Stored
+    /// screenshots use the smaller of this width and the --video-quality
+    /// width. Lower it to trade OCR legibility for less GPU work on wide
+    /// displays. Other platforms always capture native.
+    #[arg(long, default_value_t = 0)]
+    pub capture_max_width: u32,
+
     /// Keep the computer awake while screenpipe is running.
     #[arg(long, default_value_t = false)]
     pub keep_computer_awake: bool,
@@ -746,12 +778,10 @@ pub struct RecordArgs {
     #[arg(long)]
     pub capture_on_clipboard: Option<bool>,
 
-    /// Override `UiRecorderConfig::capture_scroll` — record scroll wheel
-    /// events into `ui_events`. Off by default because wheel ticks fire
-    /// at ~60Hz and inflate the table fast. When on, the recorder's
-    /// `ScrollBurstTracker` retains every correlation ID while coalescing a
-    /// wheel flick into one `ScrollStop` trigger at burst-end, then links every
-    /// persisted scroll row in the settled burst to the resulting `frame_id`.
+    /// Record coalesced scroll events in `ui_events` (enabled by default on
+    /// macOS and Windows). Sustained scrolling produces periodic capture
+    /// checkpoints plus a settled tail. The recorder retains correlation IDs
+    /// so persisted scroll rows can link to their corresponding frames.
     #[arg(long)]
     pub capture_scroll: Option<bool>,
 
@@ -910,6 +940,7 @@ pub struct RecordArgSources {
     pub language: bool,
     pub use_pii_removal: bool,
     pub async_pii_redaction: bool,
+    pub require_pii_completion: bool,
     pub redact_agent_session_secrets: bool,
     pub async_image_pii_redaction: bool,
     pub pii_backend: bool,
@@ -919,6 +950,7 @@ pub struct RecordArgSources {
     pub filter_music: bool,
     pub disable_vision: bool,
     pub disable_screenshots: bool,
+    pub focused_window_screenshots: bool,
     pub app_context: bool,
     pub enable_semantic_context: bool,
     pub ignored_windows: bool,
@@ -933,6 +965,8 @@ pub struct RecordArgSources {
     pub transcription_mode: bool,
     pub disable_telemetry: bool,
     pub video_quality: bool,
+    pub recording_detail: bool,
+    pub capture_max_width: bool,
     pub keep_computer_awake: bool,
     pub pause_on_drm_content: bool,
     pub disable_clipboard_capture: bool,
@@ -976,6 +1010,7 @@ impl RecordArgSources {
             language: from_command_line(record, "language"),
             use_pii_removal: from_command_line(record, "use_pii_removal"),
             async_pii_redaction: from_command_line(record, "async_pii_redaction"),
+            require_pii_completion: from_command_line(record, "require_pii_completion"),
             redact_agent_session_secrets: from_command_line(record, "redact_agent_session_secrets"),
             async_image_pii_redaction: from_command_line(record, "async_image_pii_redaction"),
             pii_backend: from_command_line(record, "pii_backend"),
@@ -985,6 +1020,7 @@ impl RecordArgSources {
             filter_music: from_command_line(record, "filter_music"),
             disable_vision: from_command_line(record, "disable_vision"),
             disable_screenshots: from_command_line(record, "disable_screenshots"),
+            focused_window_screenshots: from_command_line(record, "focused_window_screenshots"),
             app_context: from_command_line(record, "app_context"),
             enable_semantic_context: matches!(
                 record.value_source("enable_semantic_context"),
@@ -1002,6 +1038,8 @@ impl RecordArgSources {
             transcription_mode: from_command_line(record, "transcription_mode"),
             disable_telemetry: from_command_line(record, "disable_telemetry"),
             video_quality: from_command_line(record, "video_quality"),
+            recording_detail: from_command_line(record, "recording_detail"),
+            capture_max_width: from_command_line(record, "capture_max_width"),
             keep_computer_awake: from_command_line(record, "keep_computer_awake"),
             pause_on_drm_content: from_command_line(record, "pause_on_drm_content"),
             disable_clipboard_capture: from_command_line(record, "disable_clipboard_capture"),
@@ -1034,6 +1072,7 @@ impl RecordArgSources {
             || self.language
             || self.use_pii_removal
             || self.async_pii_redaction
+            || self.require_pii_completion
             || self.redact_agent_session_secrets
             || self.async_image_pii_redaction
             || self.pii_backend
@@ -1043,6 +1082,7 @@ impl RecordArgSources {
             || self.filter_music
             || self.disable_vision
             || self.disable_screenshots
+            || self.focused_window_screenshots
             || self.app_context
             || self.enable_semantic_context
             || self.ignored_windows
@@ -1057,6 +1097,8 @@ impl RecordArgSources {
             || self.transcription_mode
             || self.disable_telemetry
             || self.video_quality
+            || self.recording_detail
+            || self.capture_max_width
             || self.keep_computer_awake
             || self.pause_on_drm_content
             || self.disable_clipboard_capture
@@ -1207,6 +1249,7 @@ impl RecordArgs {
             disable_audio: self.disable_audio,
             disable_vision: self.disable_vision,
             disable_screenshots: self.disable_screenshots,
+            focused_window_screenshots: self.focused_window_screenshots,
             enable_semantic_context,
             semantic_context_mode,
             // CLI has no --disable-timeline flag; the desktop app drives this
@@ -1214,6 +1257,7 @@ impl RecordArgs {
             disable_timeline: false,
             use_pii_removal: self.use_pii_removal,
             async_pii_redaction: self.async_pii_redaction,
+            require_pii_completion: self.require_pii_completion,
             redact_agent_session_secrets: self.redact_agent_session_secrets,
             async_image_pii_redaction: self.async_image_pii_redaction,
             pii_backend: self.pii_backend.clone(),
@@ -1249,6 +1293,13 @@ impl RecordArgs {
                 .collect(),
             deepgram_api_key: self.deepgram_api_key.clone().unwrap_or_default(),
             video_quality: self.video_quality.clone(),
+            recording_detail: match self.recording_detail.as_str() {
+                "low_impact" => screenpipe_config::RecordingDetail::LowImpact,
+                "balanced" => screenpipe_config::RecordingDetail::Balanced,
+                "more_detail" => screenpipe_config::RecordingDetail::MoreDetail,
+                _ => screenpipe_config::RecordingDetail::Auto,
+            },
+            capture_max_width: self.capture_max_width,
             disable_snapshot_compaction: self.disable_snapshot_compaction,
             disable_meeting_detector: self.disable_meeting_detector,
             idle_capture_interval_ms: self.idle_capture_interval_ms,
@@ -1492,6 +1543,9 @@ impl RecordArgs {
         if sources.use_pii_removal {
             settings.use_pii_removal = self.use_pii_removal;
         }
+        if sources.require_pii_completion {
+            settings.require_pii_completion = self.require_pii_completion;
+        }
         if sources.async_pii_redaction {
             settings.async_pii_redaction = self.async_pii_redaction;
         }
@@ -1522,6 +1576,9 @@ impl RecordArgs {
         if sources.disable_screenshots {
             settings.disable_screenshots = self.disable_screenshots;
         }
+        if sources.focused_window_screenshots {
+            settings.focused_window_screenshots = self.focused_window_screenshots;
+        }
         if sources.app_context {
             let (enabled, mode) = self
                 .app_context
@@ -1547,9 +1604,21 @@ impl RecordArgs {
         }
         if sources.ignored_windows {
             settings.ignored_windows = self.ignored_windows.clone();
+            if !sources.included_windows {
+                remove_explicit_window_patterns(
+                    &mut settings.included_windows,
+                    &self.ignored_windows,
+                );
+            }
         }
         if sources.included_windows {
             settings.included_windows = self.included_windows.clone();
+            if !sources.ignored_windows {
+                remove_explicit_window_patterns(
+                    &mut settings.ignored_windows,
+                    &self.included_windows,
+                );
+            }
         }
         if sources.ignored_urls || sources.url_block {
             settings.ignored_urls = self.combined_ignored_urls();
@@ -1578,8 +1647,14 @@ impl RecordArgs {
         if sources.disable_telemetry {
             settings.analytics_enabled = !self.disable_telemetry;
         }
+        if sources.recording_detail {
+            settings.recording_detail = self.to_recording_settings().recording_detail;
+        }
         if sources.video_quality {
             settings.video_quality = self.video_quality.clone();
+        }
+        if sources.capture_max_width {
+            settings.capture_max_width = self.capture_max_width;
         }
         if sources.keep_computer_awake {
             settings.keep_computer_awake = self.keep_computer_awake;
@@ -1619,6 +1694,18 @@ impl RecordArgs {
             }
         }
     }
+}
+
+/// An explicit CLI choice supersedes an equivalent saved opposite choice.
+/// Compare parsed patterns, not matching windows: broader privacy exclusions stay intact.
+fn remove_explicit_window_patterns(saved: &mut Vec<String>, explicit: &[String]) {
+    use screenpipe_core::window_pattern::WindowPattern;
+
+    let explicit = WindowPattern::parse_list(explicit);
+    saved.retain(|raw| match WindowPattern::parse(raw) {
+        Some(pattern) => !explicit.contains(&pattern),
+        None => true,
+    });
 }
 
 fn load_recording_settings_from_store(
@@ -2583,6 +2670,141 @@ mod tests {
         RecordArgSources::from_cli_matches(&matches)
     }
 
+    #[tokio::test]
+    async fn explicit_window_filter_replaces_saved_opposite_and_survives_restart() {
+        use screenpipe_screen::capture_screenshot_by_window::WindowFilters;
+
+        for (flag, include) in [("--included-windows", true), ("--ignored-windows", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let saved = screenpipe_config::RecordingSettings {
+                user_id: "window-filter-test".into(),
+                device_tier: Some("mid".into()),
+                ignored_windows: vec!["Cursor".into(), "Private".into()],
+                included_windows: vec!["Cursor".into(), "Editor".into()],
+                ..Default::default()
+            };
+            persist_recording_settings_to_store(root.path(), &saved, false).unwrap();
+            let argv = ["screenpipe", "record", "--api-auth=false", flag, "cursor"];
+            let config = record_args(argv)
+                .into_recording_config(root.path().into(), &record_sources(argv))
+                .await
+                .unwrap();
+            let (ignored, included) = if include {
+                (vec!["Private".to_string()], vec!["cursor".to_string()])
+            } else {
+                (vec!["cursor".to_string()], vec!["Editor".to_string()])
+            };
+            assert_eq!(config.ignored_windows, ignored);
+            assert_eq!(config.included_windows, included);
+            let filters =
+                WindowFilters::new(&config.ignored_windows, &config.included_windows, &[]);
+            assert_eq!(filters.is_valid("Cursor", "Project"), include);
+            assert!(!filters.is_valid("Private", "Secrets"));
+
+            let reloaded = load_recording_settings_from_store(root.path())
+                .unwrap()
+                .unwrap();
+            assert_eq!(reloaded.ignored_windows, ignored);
+            assert_eq!(reloaded.included_windows, included);
+            let argv = ["screenpipe", "record", "--api-auth=false"];
+            let restarted = record_args(argv)
+                .into_recording_config(root.path().into(), &record_sources(argv))
+                .await
+                .unwrap();
+            assert_eq!(restarted.ignored_windows, ignored);
+            assert_eq!(restarted.included_windows, included);
+        }
+    }
+
+    #[test]
+    fn explicit_window_filter_only_removes_equivalent_saved_patterns() {
+        let argv = [
+            "screenpipe",
+            "record",
+            "--included-windows",
+            " CURSOR :: Project ",
+            "--included-windows",
+            " ÉDITEUR ",
+        ];
+        let mut settings = screenpipe_config::RecordingSettings {
+            ignored_windows: vec![
+                "cursor::project".into(),
+                "Éditeur".into(),
+                "Cursor::Private".into(),
+                "Cursor".into(),
+                "Cur".into(),
+                "::Project".into(),
+                "Private".into(),
+            ],
+            ..Default::default()
+        };
+        record_args(argv).apply_explicit_overrides(&mut settings, &record_sources(argv));
+        assert_eq!(
+            settings.ignored_windows,
+            vec!["Cursor::Private", "Cursor", "Cur", "::Project", "Private",]
+        );
+    }
+
+    #[test]
+    fn explicit_window_filter_preserves_both_lists_when_both_are_supplied() {
+        use screenpipe_screen::capture_screenshot_by_window::WindowFilters;
+
+        for argv in [
+            [
+                "screenpipe",
+                "record",
+                "--included-windows",
+                "Cursor",
+                "--ignored-windows",
+                "Cursor",
+            ],
+            [
+                "screenpipe",
+                "record",
+                "--ignored-windows",
+                "Cursor",
+                "--included-windows",
+                "Cursor",
+            ],
+        ] {
+            let args = record_args(argv);
+            let mut settings = screenpipe_config::RecordingSettings::default();
+            args.apply_explicit_overrides(&mut settings, &record_sources(argv));
+            assert_eq!(settings.ignored_windows, vec!["Cursor"]);
+            assert_eq!(settings.included_windows, vec!["Cursor"]);
+            let filters =
+                WindowFilters::new(&settings.ignored_windows, &settings.included_windows, &[]);
+            assert!(!filters.is_valid("Cursor", "Project"));
+        }
+    }
+
+    #[test]
+    fn absent_window_filter_flags_and_desktop_conversion_preserve_saved_policy() {
+        use screenpipe_screen::capture_screenshot_by_window::WindowFilters;
+
+        let mut settings = screenpipe_config::RecordingSettings {
+            ignored_windows: vec!["Cursor".into(), "Private".into()],
+            included_windows: vec!["Cursor".into()],
+            ..Default::default()
+        };
+        let saved = serde_json::to_value(&settings).unwrap();
+        let argv = ["screenpipe", "record"];
+        record_args(argv).apply_explicit_overrides(&mut settings, &record_sources(argv));
+        assert_eq!(serde_json::to_value(&settings).unwrap(), saved);
+        let config = crate::recording_config::RecordingConfig::from_settings(
+            &settings,
+            PathBuf::from("/tmp/window-filter-desktop-test"),
+            None,
+        );
+        assert_eq!(config.ignored_windows, settings.ignored_windows);
+        assert_eq!(config.included_windows, settings.included_windows);
+        let ui = config.to_ui_recorder_config();
+        assert_eq!(ui.excluded_windows, settings.ignored_windows);
+        assert_eq!(ui.included_windows, settings.included_windows);
+        let filters = WindowFilters::new(&config.ignored_windows, &config.included_windows, &[]);
+        assert!(!filters.is_valid("Cursor", "Project"));
+    }
+
     #[test]
     fn test_incognito_flags_default_to_basic_filtering() {
         let cli = Cli::try_parse_from(["screenpipe", "record"]).unwrap();
@@ -2708,6 +2930,32 @@ mod tests {
     }
 
     #[test]
+    fn recording_detail_cli_preserves_saved_mode_unless_explicitly_overridden() {
+        let mut settings = screenpipe_config::RecordingSettings {
+            recording_detail: screenpipe_config::RecordingDetail::LowImpact,
+            ..Default::default()
+        };
+        let args = record_args(["screenpipe", "record"]);
+        args.apply_explicit_overrides(&mut settings, &record_sources(["screenpipe", "record"]));
+        assert_eq!(
+            settings.recording_detail,
+            screenpipe_config::RecordingDetail::LowImpact
+        );
+        let args = record_args(["screenpipe", "record", "--recording-detail", "more_detail"]);
+        let sources = record_sources(["screenpipe", "record", "--recording-detail", "more_detail"]);
+        args.apply_explicit_overrides(&mut settings, &sources);
+        assert!(sources.has_recording_override());
+        assert_eq!(
+            settings.recording_detail,
+            screenpipe_config::RecordingDetail::MoreDetail
+        );
+        assert!(
+            Cli::try_parse_from(["screenpipe", "record", "--recording-detail", "unbounded"])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_new_defaults_preserve_saved_choices() {
         let args = record_args(["screenpipe", "record"]);
         let sources = record_sources(["screenpipe", "record"]);
@@ -2718,6 +2966,7 @@ mod tests {
             disable_clipboard_capture: false,
             disable_keyboard_capture: false,
             video_quality: "max".to_string(),
+            capture_max_width: 2560,
             use_all_monitors: false,
             monitor_ids: vec!["42".to_string()],
             ..Default::default()
@@ -2726,6 +2975,20 @@ mod tests {
         args.apply_defaults_and_overrides(&mut settings, None, &sources);
         assert_eq!(serde_json::to_value(&settings).unwrap(), before);
         assert!(!sources.has_recording_override());
+    }
+
+    #[test]
+    fn explicit_capture_max_width_overrides_saved_value() {
+        let argv = ["screenpipe", "record", "--capture-max-width", "1920"];
+        let args = record_args(argv);
+        let sources = record_sources(argv);
+        let mut settings = screenpipe_config::RecordingSettings {
+            capture_max_width: 2560,
+            ..Default::default()
+        };
+        args.apply_defaults_and_overrides(&mut settings, None, &sources);
+        assert_eq!(settings.capture_max_width, 1920);
+        assert!(sources.has_recording_override());
     }
 
     #[test]
@@ -2748,6 +3011,7 @@ mod tests {
                     "balanced"
                 }
             );
+            assert_eq!(settings.capture_max_width, 0);
             assert!(settings.use_all_monitors);
             assert!(settings.monitor_ids.is_empty());
         }
@@ -3214,6 +3478,47 @@ mod tests {
             }
             _ => panic!("expected Record command"),
         }
+    }
+
+    #[test]
+    fn focused_window_screenshots_explicit_on_off_and_saved_choice() {
+        for (argv, saved, expected) in [
+            (vec!["screenpipe", "record"], true, true),
+            (
+                vec!["screenpipe", "record", "--focused-window-screenshots"],
+                false,
+                true,
+            ),
+            (
+                vec!["screenpipe", "record", "--focused-window-screenshots=false"],
+                true,
+                false,
+            ),
+        ] {
+            let matches = Cli::command().try_get_matches_from(&argv).unwrap();
+            let sources = RecordArgSources::from_cli_matches(&matches);
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let mut settings = screenpipe_config::RecordingSettings {
+                focused_window_screenshots: saved,
+                ..Default::default()
+            };
+            let Command::Record(args) = cli.command else {
+                panic!("expected record")
+            };
+            args.apply_explicit_overrides(&mut settings, &sources);
+            assert_eq!(settings.focused_window_screenshots, expected);
+            assert_eq!(
+                args.to_recording_settings().focused_window_screenshots,
+                args.focused_window_screenshots
+            );
+        }
+        let Command::Record(args) = Cli::try_parse_from(["screenpipe", "record"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected record")
+        };
+        assert!(!args.focused_window_screenshots);
     }
 
     #[test]

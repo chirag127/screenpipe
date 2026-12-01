@@ -102,6 +102,8 @@ import {
 } from "@/lib/utils/calendar";
 import { cn } from "@/lib/utils";
 import { AttendeesPill } from "./attendees-pill";
+import { MeetingAppLabel } from "./meeting-app-label";
+import { CalendarNudge } from "./calendar-nudge";
 import { Receipts } from "./receipts";
 import { ReplayStrip } from "./replay-strip";
 import { ListeningSticks } from "./listening-sticks";
@@ -181,6 +183,7 @@ import {
   MEETING_RULE_ACTION_CLASS,
   MEETING_SHELL_CLASS,
   MeetingSummarySurface,
+  useMeetingSummaryTab,
   MeetingWorkspaceTabs,
   stopMeetingAndOpenSummary,
   type MeetingWorkspaceTab,
@@ -247,6 +250,7 @@ interface NoteViewProps {
   captureDevices?: LiveCaptureDevice[];
   onCaptureDevicesRefresh?: () => void | Promise<void>;
   calendarEvents?: CalendarEvent[];
+  onOpenCalendarConnections?: () => void;
   transcriptOpenIntent?: TranscriptOpenIntent;
   transcriptOpenRequestKey?: number;
   initialWorkspaceTab?: MeetingWorkspaceTab;
@@ -300,6 +304,7 @@ export function NoteView({
   captureDevices = [],
   onCaptureDevicesRefresh,
   calendarEvents = [],
+  onOpenCalendarConnections,
   transcriptOpenIntent,
   transcriptOpenRequestKey,
   initialWorkspaceTab,
@@ -338,6 +343,7 @@ export function NoteView({
   );
   const [summaryLifecycle, setSummaryLifecycle] =
     useState<MeetingSummaryLifecycle>({ kind: "idle" });
+  const [summarySavePending, setSummarySavePending] = useState(false);
   const [summaryStatusRefreshKey, setSummaryStatusRefreshKey] = useState(0);
   const [summaryRevealKey, setSummaryRevealKey] = useState(0);
   const [summaryPresetIds, setSummaryPresetIds] = useState<string[]>([]);
@@ -567,6 +573,7 @@ export function NoteView({
   });
   const visibleSummaryLifecycle = summaryPresentation.lifecycle;
   const summaryWorking = summaryPresentation.working;
+  useMeetingSummaryTab(summaryWorking, setActiveTab);
   const retranscriptionSummaryRefreshWorking =
     transcriptRefreshRequested === true &&
     !summarizing &&
@@ -581,6 +588,7 @@ export function NoteView({
       : null;
   const summaryExecutionIdRef = useRef<number | null>(summaryExecutionId);
   summaryExecutionIdRef.current = summaryExecutionId;
+  const refreshedSummaryExecutionRef = useRef<number | null>(null);
   const summaryStreamsRef = useRef(
     new Map<number, MeetingSummaryStreamState>(),
   );
@@ -621,7 +629,7 @@ export function NoteView({
       const pipe = parsePipeSessionId(envelope.sessionId);
       if (!pipe || pipe.pipeName !== summaryPipeSlug) return;
       const executionId = envelope.executionId ?? pipe.executionId;
-      if (executionId == null) return;
+      if (executionId == null || executionId === refreshedSummaryExecutionRef.current) return;
 
       const next = advanceMeetingSummaryStream(
         streams.get(executionId) ?? emptyMeetingSummaryStream(),
@@ -649,8 +657,6 @@ export function NoteView({
       streams.clear();
     };
   }, [summaryPipeSlug]);
-
-  const refreshedSummaryExecutionRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (isLive || !meeting.meeting_end) return;
@@ -742,6 +748,9 @@ export function NoteView({
               if (updatedMeeting.note !== meeting.note) {
                 setSummaryRevealKey((key) => key + 1);
               }
+              if (updatedMeeting.note === meeting.note) {
+                setRenderedSummaryStream(null);
+              }
               onSavedRef.current(updatedMeeting);
             } else {
               // Execution completion and the meeting-note write are separate
@@ -754,6 +763,7 @@ export function NoteView({
             summarySavePending = true;
           }
         }
+        setSummarySavePending(summarySavePending);
         setSummaryLifecycle(next);
 
         // Never stop: settling to idle used to end the poll, which is how a
@@ -836,11 +846,22 @@ export function NoteView({
         const images: string[] = [];
         for (const path of imagePaths) {
           const raw = imageBytesToDataUrl(path, await readFile(path));
-          if (raw) images.push(await resizeImageDataUrl(raw));
+          const image = raw && (await resizeImageDataUrl(raw));
+          if (image) images.push(image);
         }
         if (images.length === 0) return;
         const { x, y } = toClient(pos);
-        noteEditorRef.current?.insertImages(images, { clientX: x, clientY: y });
+        const editor = noteEditorRef.current;
+        // The note closed (another meeting opened) while the files were read.
+        if (!editor) return;
+        if (!editor.insertImages(images, { clientX: x, clientY: y })) {
+          // The note is read-only while a summary is written into it.
+          toast({
+            title: ui("Couldn't insert image"),
+            description: ui("Wait for the summary to finish, then drop the image again."),
+          });
+          return;
+        }
         posthog.capture("meeting_note_images_inserted", {
           meeting_id: meeting.id,
           count: images.length,
@@ -1109,6 +1130,9 @@ export function NoteView({
       const next = meeting.note ?? "";
       if (next !== note) {
         setNote(next);
+        // The persisted note now owns the surface; stale stream text must not
+        // mask subsequent inline edits.
+        setRenderedSummaryStream(null);
         if (summaryRevealPendingRef.current) {
           summaryRevealPendingRef.current = false;
           setSummaryRevealKey((key) => key + 1);
@@ -2138,6 +2162,21 @@ export function NoteView({
   }
   const meetingMenuGroups: MeetingMenuGroup[] = [
     { label: ui("Summary"), items: summaryMenuItems },
+    ...(onOpenCalendarConnections
+      ? [
+          {
+            label: ui("Settings"),
+            items: [
+              {
+                key: "calendar-connections",
+                label: ui("Calendar connections"),
+                icon: Calendar,
+                onSelect: onOpenCalendarConnections,
+              },
+            ],
+          },
+        ]
+      : []),
     ...(isLive || resuming
       ? []
       : [
@@ -2236,7 +2275,7 @@ export function NoteView({
         initialDestination={requestedShareDestination}
       />
       {meetingConfirmations}
-      {isDraggingImage && (
+      {isDraggingImage && !summaryWorking && (
         <div className="pointer-events-none absolute inset-0 z-50 flex items-center justify-center bg-background/60">
           <div className="border border-foreground bg-foreground px-12 py-10 text-background">
             <span className="text-sm font-medium tracking-tight">
@@ -2296,12 +2335,7 @@ export function NoteView({
                 <span>{meetingDurationLabel}</span>
               </>
             )}
-            {meeting.meeting_app && meeting.meeting_app !== "manual" && (
-              <>
-                <span aria-hidden>·</span>
-                <span>{meeting.meeting_app}</span>
-              </>
-            )}
+            <MeetingAppLabel app={meeting.meeting_app} />
             <span className="ml-1">
               <AttendeesPill
                 value={attendees}
@@ -2310,6 +2344,8 @@ export function NoteView({
               />
             </span>
           </div>
+
+          {onOpenCalendarConnections && <CalendarNudge meeting={meeting} onConnect={onOpenCalendarConnections} />}
 
           <MeetingWorkspaceTabs
             value={activeTab}
@@ -2482,6 +2518,9 @@ export function NoteView({
         {activeTab === "summary" && (
           <MeetingSummarySurface
             note={note}
+            onNoteChange={
+              !summaryWorking && !summarySavePending ? setNote : undefined
+            }
             state={summarySurfaceState}
             detail={summaryStatus.detail}
             streamedSummary={streamedSummary}

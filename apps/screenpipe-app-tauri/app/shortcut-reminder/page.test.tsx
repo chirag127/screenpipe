@@ -15,6 +15,7 @@ import ShortcutReminderPage from "./page";
 import { formatShortcut } from "./format-shortcut";
 
 const mocks = vi.hoisted(() => ({
+  starred: { active: undefined as undefined | { end: string }, now: 0 },
   getRecordingHealthState: vi.fn(),
   overlayRestartRecording: vi.fn(),
   listen: vi.fn(),
@@ -23,6 +24,8 @@ const mocks = vi.hoisted(() => ({
   hideShortcutReminder: vi.fn(),
   snoozeShortcutReminderForHour: vi.fn(),
   showWindow: vi.fn(),
+  toggleStarredSessions: vi.fn().mockResolvedValue({ status: "ok", data: null }),
+  platform: { isMac: true, isWindows: false, isLoading: false },
   setSize: vi.fn(),
   setPosition: vi.fn(),
   setShortcutOverlayAnchor: vi.fn(),
@@ -102,7 +105,7 @@ vi.mock("posthog-js", () => ({
 }));
 
 vi.mock("@/lib/hooks/use-platform", () => ({
-  usePlatform: () => ({ isMac: true, isWindows: false, isLoading: false }),
+  usePlatform: () => mocks.platform,
 }));
 
 vi.mock("@/lib/hooks/use-settings", () => ({
@@ -122,9 +125,12 @@ vi.mock("@/lib/utils/tauri", () => ({
     hideShortcutReminder: mocks.hideShortcutReminder,
     snoozeShortcutReminderForHour: mocks.snoozeShortcutReminderForHour,
     showWindow: mocks.showWindow,
+    toggleStarredSessions: mocks.toggleStarredSessions,
     setShortcutOverlayAnchor: mocks.setShortcutOverlayAnchor,
   },
 }));
+
+vi.mock("@/components/starred-sessions/use-starred-sessions", () => ({ useStarredSessions: () => mocks.starred }));
 
 vi.mock("./use-overlay-data", () => ({
   useOverlayData: () => ({
@@ -474,6 +480,38 @@ describe("recording health hover detail", () => {
         exact: false,
       }),
     ).toBeVisible();
+  });
+
+  it.each([
+    [undefined, "Control+Super+B"],
+    [{}, "Control+Super+B"],
+    [{ starSessionShortcut: "" }, "Control+Super+B"],
+    [{ starSessionShortcut: "Alt+Shift+J" }, "Alt+Shift+J"],
+  ])("shows the star shortcut from settings %j on hover and focus", async (settings, shortcut) => {
+    mocks.getRecordingHealthState.mockResolvedValue("normal");
+    mocks.storeGet.mockResolvedValue(settings);
+    render(<ShortcutReminderPage />);
+    fireEvent.mouseEnter(await screen.findByTestId("shortcut-reminder-root"));
+    const star = screen.getByRole("button", { name: "Starred work sessions" });
+    fireEvent.mouseEnter(star);
+    expect(await screen.findByText(formatShortcut(shortcut, "macos"), { exact: false })).toBeVisible();
+    fireEvent.mouseEnter(screen.getByTitle("Open timeline"));
+    fireEvent.focus(star);
+    expect(await screen.findByText(formatShortcut(shortcut, "macos"), { exact: false })).toBeVisible();
+  });
+
+  it("hides the disabled star shortcut while keeping its action label", async () => {
+    mocks.getRecordingHealthState.mockResolvedValue("normal");
+    mocks.storeGet.mockResolvedValue({
+      starSessionShortcut: "Alt+Shift+J",
+      disabledShortcuts: ["starSessionShortcut"],
+    });
+    render(<ShortcutReminderPage />);
+    fireEvent.mouseEnter(await screen.findByTestId("shortcut-reminder-root"));
+    fireEvent.mouseEnter(screen.getByRole("button", { name: "Starred work sessions" }));
+    expect(await screen.findByText("Star work session")).toBeVisible();
+    expect(screen.queryByText(formatShortcut("Alt+Shift+J", "macos"), { exact: false })).toBeNull();
+    expect(screen.queryByText(formatShortcut("Control+Super+B", "macos"), { exact: false })).toBeNull();
   });
 
   it("leaves no black bar under the dock when no control is hovered", async () => {
@@ -848,5 +886,124 @@ describe("drag to pin", () => {
     expect(mocks.setPosition).toHaveBeenCalledWith(
       expect.objectContaining({ x: 949, y: 12 }),
     );
+  });
+});
+
+
+describe("starred sessions during a live meeting", () => {
+  it("opens session controls while keeping the meeting running", async () => {
+    mocks.getRecordingHealthState.mockResolvedValue("normal");
+    mocks.storeGet.mockResolvedValue(undefined);
+    Object.assign(mocks.meetingOverlayState, {active:true,activeMeetingId:42,stoppableMeetingId:42});
+    render(<ShortcutReminderPage />);
+    fireEvent.mouseEnter(await screen.findByTestId("shortcut-reminder-root"));
+    fireEvent.click(await screen.findByRole("button",{name:"Starred work sessions"}));
+    await waitFor(() => expect(mocks.toggleStarredSessions).toHaveBeenCalled());
+    expect(mocks.stopMeeting).not.toHaveBeenCalled();
+    cleanup();
+    Object.assign(mocks.meetingOverlayState, {active:false,activeMeetingId:null,stoppableMeetingId:null});
+  });
+});
+
+
+describe("cross-platform star controls", () => {
+  it.each(["windows", "linux"])("opens the shared dialog on %s without growing the toolbar", async (platform) => {
+    mocks.platform.isMac = false;
+    mocks.platform.isWindows = platform === "windows";
+    mocks.getRecordingHealthState.mockResolvedValue("normal");
+    mocks.storeGet.mockResolvedValue(undefined);
+    mocks.toggleStarredSessions.mockClear();
+    mocks.showWindow.mockClear();
+    render(<ShortcutReminderPage />);
+    fireEvent.mouseEnter(await screen.findByTestId("shortcut-reminder-root"));
+    const star = await screen.findByRole("button", { name: "Starred work sessions" });
+    fireEvent.mouseEnter(star);
+    const binding = platform === "windows" ? "Alt+Shift+B" : "Control+Super+B";
+    expect(await screen.findByText(formatShortcut(binding, platform as "windows" | "linux"), { exact: false })).toBeVisible();
+    fireEvent.click(star);
+    await waitFor(() => expect(mocks.toggleStarredSessions).toHaveBeenCalledTimes(1));
+    expect(mocks.showWindow).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "15 min" })).toBeNull();
+    expect(star).toHaveAttribute("aria-haspopup", "dialog");
+    cleanup();
+    mocks.platform.isMac = true;
+    mocks.platform.isWindows = false;
+  });
+
+  it("shows an actionable error when the window cannot open", async () => {
+    mocks.getRecordingHealthState.mockResolvedValue("normal");
+    mocks.toggleStarredSessions.mockResolvedValueOnce({ status: "error", error: "unavailable" });
+    render(<ShortcutReminderPage />);
+    fireEvent.mouseEnter(await screen.findByTestId("shortcut-reminder-root"));
+    fireEvent.click(await screen.findByRole("button", { name: "Starred work sessions" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not open session controls");
+    cleanup();
+  });
+});
+
+it("shows remaining minutes in the star button and updates the active disclosure", async () => {
+  mocks.meetingOverlayState.active = false;
+  mocks.getRecordingHealthState.mockResolvedValue("normal");
+  mocks.starred = { active: { end: new Date(3600000).toISOString() }, now: 59000 };
+  const view = render(<ShortcutReminderPage />);
+  fireEvent.mouseEnter(await screen.findByTestId("shortcut-reminder-root"));
+  const star = await screen.findByRole("button", { name: "60 min left · click to end" });
+  expect(star).toHaveTextContent("60m");
+  fireEvent.mouseEnter(star);
+  expect(await screen.findByText("60 min left · click to end", { exact: false })).toBeVisible();
+  mocks.starred.now = 60000;
+  view.rerender(<ShortcutReminderPage />);
+  expect(screen.getByRole("button", { name: "59 min left · click to end" })).toHaveTextContent("59m");
+  mocks.starred.active = undefined;
+  view.rerender(<ShortcutReminderPage />);
+  expect(screen.getByRole("button", { name: "Starred work sessions" })).not.toHaveTextContent("59m");
+  cleanup();
+});
+
+
+describe("simplified enterprise reminder", () => {
+  beforeEach(() => {
+    cleanup();
+    mocks.getRecordingHealthState.mockResolvedValue("normal");
+    mocks.meetingOverlayState.active = false;
+    mocks.platform.isLoading = false;
+    mocks.listen.mockClear();
+    mocks.listen.mockResolvedValue(vi.fn());
+    mocks.storeGet.mockResolvedValue(undefined);
+    mocks.showWindow.mockClear();
+    mocks.toggleStarredSessions.mockClear();
+    mocks.toggleStarredSessions.mockResolvedValue({ status: "ok", data: null });
+  });
+
+  it("keeps starring and status while removing full-app controls at launch", async () => {
+    window.history.replaceState({}, "", "/shortcut-reminder?simplified=true");
+    try {
+      render(<ShortcutReminderPage />);
+      fireEvent.mouseEnter(await screen.findByTitle("Starred work sessions"));
+      await waitFor(() => expect(mocks.setSize).toHaveBeenCalledWith(expect.objectContaining({ width: 96, height: 62 })));
+      expect(screen.queryByTitle("Open search")).toBeNull();
+      expect(screen.queryByTitle("Open chat")).toBeNull();
+      expect(screen.queryByTitle("Open timeline")).toBeNull();
+      expect(screen.getByTitle("Microphone capture status")).toBeVisible();
+      fireEvent.click(screen.getByTitle("Starred work sessions"));
+      await waitFor(() => expect(mocks.toggleStarredSessions).toHaveBeenCalledTimes(1));
+      expect(mocks.showWindow).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
+  it("applies a live policy update to an existing reminder", async () => {
+    render(<ShortcutReminderPage />);
+    fireEvent.mouseEnter(await screen.findByTitle("Open timeline"));
+    expect(screen.getByTitle("Open search")).toBeVisible();
+    const listener = mocks.listen.mock.calls.find(([name]) => name === "shortcut-reminder-update")?.[1];
+    expect(listener).toBeTypeOf("function");
+    await act(async () => listener({ payload: JSON.stringify({ simplifiedUI: "true" }) }));
+    fireEvent.mouseEnter(await screen.findByTitle("Starred work sessions"));
+    expect(screen.queryByTitle("Open search")).toBeNull();
+    expect(screen.queryByTitle("Open chat")).toBeNull();
+    cleanup();
   });
 });

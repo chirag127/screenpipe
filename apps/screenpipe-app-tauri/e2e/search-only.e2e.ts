@@ -23,6 +23,8 @@ type State = {
   capture_running: boolean;
   webviews: string[];
   keep_search_after_quit: boolean;
+  tray_registered: boolean;
+  platform: string;
 };
 async function request(
   base: string,
@@ -60,16 +62,20 @@ const counts = async () => {
     history,
     framesWritten: health.pipeline?.frames_db_written,
     uiEvents: health.ui_recorder?.events_inserted,
+    lastFrame: health.last_frame_timestamp,
     lastAudio: health.last_audio_timestamp,
   };
 };
 
 const initial = await state();
+assert(initial.platform, "The E2E app must report its target platform");
+const windowsTray = initial.platform === "windows";
 assert(initial.keep_search_after_quit, "The preference defaults On");
 assert(
   initial.capture_intended && initial.capture_running,
   "Start real capture before running this check",
 );
+assert(initial.tray_registered, "Normal recording has a native tray");
 const history = await request(api, "/search?limit=1&content_type=all");
 assert(
   history.data?.length > 0,
@@ -85,7 +91,8 @@ for (let cycle = 0; cycle < 2; cycle++) {
       !s.entering &&
       !s.capture_intended &&
       !s.capture_running &&
-      s.webviews.length === 0
+      s.webviews.length === 0 &&
+      (!windowsTray || !s.tray_registered)
     );
   }, "Quit stops capture and destroys webviews");
   assert.equal(
@@ -93,6 +100,23 @@ for (let cycle = 0; cycle < 2; cycle++) {
     initial.pid,
     "Quit must retain the existing process",
   );
+  if (windowsTray) {
+    assert.equal(
+      (await state()).tray_registered,
+      false,
+      "Quit removes the native tray registration",
+    );
+    assert.equal(
+      (await request(control, "/e2e/search-only/recreate-tray", "POST")).accepted,
+      true,
+      "Native tray recreation completed",
+    );
+    assert.equal(
+      (await state()).tray_registered,
+      false,
+      "Explicit tray recreation cannot resurrect search-only tray UI",
+    );
+  }
   assert(
     (await request(api, "/search?limit=1&content_type=all")).data.length > 0,
     "External history request succeeds after Quit",
@@ -127,21 +151,46 @@ for (let cycle = 0; cycle < 2; cycle++) {
     async () => (await state()).webviews.includes("home"),
     "Reopen shows Home",
   );
-  const reopened = await state();
-  assert.equal(reopened.pid, initial.pid);
-  assert(
-    !reopened.capture_running && !reopened.capture_intended,
-    "Reopen must leave capture paused",
-  );
-  assert(
-    (await request(control, "/e2e/search-only/resume", "POST")).resumed,
-    "Explicit resume works",
-  );
   await until(
-    async () => (await state()).capture_running,
-    "Recording resumes explicitly",
+    async () => {
+      const s = await state();
+      return s.capture_running && s.capture_intended;
+    },
+    "Reopening resumes recording without a separate Start action",
   );
+  assert.equal((await state()).pid, initial.pid);
+  assert.equal(
+    (await state()).tray_registered,
+    true,
+    "Manual reopen restores the native tray",
+  );
+  await until(async () => {
+    const resumed = await counts();
+    return Date.parse(resumed.lastFrame) > Date.parse(stopped.lastFrame);
+  }, "Reopened capture persists new frames");
 }
+
+await request(control, "/e2e/search-only/quit", "POST");
+await until(async () => {
+  const s = await state();
+  return s.search_only && !s.entering && !s.capture_running;
+}, "Quit before retained-server failure");
+const beforeServerStop = await counts();
+assert.equal(
+  (await request(control, "/e2e/search-only/stop-server", "POST")).stopped,
+  true,
+  "Stop the retained server through the normal lifecycle owner",
+);
+await request(control, "/e2e/search-only/reopen", "POST");
+await until(async () => {
+  const s = await state();
+  return !s.search_only && s.capture_running && s.capture_intended;
+}, "Reopen starts the server and capture when the retained server is absent");
+assert.equal((await state()).pid, initial.pid);
+await until(async () => {
+  const resumed = await counts();
+  return Date.parse(resumed.lastFrame) > Date.parse(beforeServerStop.lastFrame);
+}, "Reopen after server loss persists new frames");
 
 await request(control, "/e2e/search-only/quit", "POST");
 await until(async () => {
@@ -158,7 +207,8 @@ await until(async () => {
       s.search_only &&
       !s.capture_running &&
       !s.capture_intended &&
-      s.webviews.length === 0
+      s.webviews.length === 0 &&
+      (!windowsTray || !s.tray_registered)
     );
   } catch {
     return false;
@@ -178,6 +228,30 @@ assert.deepEqual(
   beforeRestart,
   "Relaunch creates no captures",
 );
+await request(control, "/e2e/search-only/reopen", "POST");
+await until(async () => {
+  const s = await state();
+  return (
+    !s.search_only &&
+    s.capture_running &&
+    s.capture_intended &&
+    s.tray_registered
+  );
+}, "Manual reopen after an updater restart resumes capture");
+const recordingBeforeUpdate = await state();
+await request(control, "/e2e/search-only/restart", "POST");
+await until(async () => {
+  try {
+    const s = await state();
+    return (
+      s.pid !== recordingBeforeUpdate.pid &&
+      s.capture_intended &&
+      s.capture_running
+    );
+  } catch {
+    return false;
+  }
+}, "Updater relaunch while recording restores recording");
 console.log(
-  "PASS: two Quit/search/reopen/resume cycles, same PID, stable capture counts, blocked mutations, updater relaunch restores search with recording paused",
+  "PASS: Quit/search/reopen resumes and persists frames in the same PID, including after retained-server loss; Quit blocks captures and mutations; updater relaunch preserves paused search or active recording",
 );

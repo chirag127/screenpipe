@@ -6,6 +6,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@/lib/i18n/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import type { PostHog } from "posthog-js";
+import { syncPostHogIdentity } from "@/lib/posthog-identity";
 
 const mocks = vi.hoisted(() => ({
   personalLocalBuild: false,
@@ -55,10 +56,12 @@ const mocks = vi.hoisted(() => ({
     aiPresets: [{ id: "local", model: "local-test", provider: "native-ollama", defaultPreset: true }],
     deviceTier: "low" as string | null | undefined,
     user: null as null | {
+      id?: string;
       cloud_subscribed?: boolean;
       app_entitled?: boolean;
       has_payment_method?: boolean;
       entitlement_source?: string;
+      entitlement?: import("@/lib/app-entitlement").AppEntitlement;
       subscription_plan?: string;
       enterprise_account?: { org_name?: string; role?: string };
       // Plan selection needs a token to open checkout, so page.tsx keeps the
@@ -273,44 +276,24 @@ describe("enterprise onboarding authentication", () => {
     mocks.isSettingsLoaded = true;
   });
 
-  it("resumes the first-task choice and saves a workflow goal without duplicating a prior save", async () => {
+  it("resumes the first-task choice and opens Workflows without writing priorities", async () => {
     mocks.enterprisePolicy.isManagedDeployment = false;
     onboardingData.currentStep = "first-task";
-    mocks.loadWorkProfile.mockResolvedValueOnce({
-      priorities: "Customer follow-ups", summary: "Customer support",
-    });
     render(<OnboardingPage />);
     fireEvent.click(await screen.findByRole("button", { name: /Understand a workflow/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Customer follow-ups" }));
-    fireEvent.click(screen.getByRole("button", { name: "Open Workflows" }));
     await waitFor(() => expect(mocks.completeOnboarding).toHaveBeenCalledWith({ method: "setup_finished" }));
     expect(mocks.saveProductMode).toHaveBeenCalledWith("workflows");
-    expect(mocks.saveWorkProfile).toHaveBeenCalledWith(expect.objectContaining({
-      priorities: "Customer follow-ups", summary: "Customer support",
-    }));
+    expect(mocks.loadWorkProfile).not.toHaveBeenCalled();
+    expect(mocks.saveWorkProfile).not.toHaveBeenCalled();
     expect(screen.queryByText("regular sign in")).not.toBeInTheDocument();
   });
 
-  it("offers regular sign-in and Enterprise Key on the login step", () => {
+  it.each(["choice", "license_key"])("shows regular sign-in for managed state %s", (state) => {
+    mocks.enterprisePolicy.authenticationState = state;
     render(<OnboardingPage />);
-
     expect(screen.getByText("regular sign in")).toBeInTheDocument();
-    fireEvent.click(
-      screen.getByRole("button", { name: /use enterprise key/i }),
-    );
-    expect(mocks.selectAuthenticationMethod).toHaveBeenCalledWith(
-      "license_key",
-    );
-  });
-
-  it("renders Enterprise Key entry on the onboarding login step", () => {
-    mocks.enterprisePolicy.authenticationState = "license_key";
-    render(<OnboardingPage />);
-
-    expect(screen.getByText("enterprise key form")).toBeInTheDocument();
-    expect(screen.queryByText("regular sign in")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /sign in instead/i }));
-    expect(mocks.selectAuthenticationMethod).toHaveBeenCalledWith("account");
+    expect(screen.queryByRole("button", { name: /use enterprise key/i })).not.toBeInTheDocument();
+    expect(screen.queryByText("enterprise key form")).not.toBeInTheDocument();
   });
 
   it("keeps non-enterprise onboarding on regular sign-in", () => {
@@ -340,7 +323,8 @@ describe("enterprise onboarding authentication", () => {
     mocks.personalLocalBuild = true;
     mocks.enterprisePolicy.authenticationState = "license_key";
     render(<OnboardingPage />);
-    expect(await screen.findByText("enterprise key form")).toBeInTheDocument();
+    expect(await screen.findByText("regular sign in")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Continue locally without an account" })).not.toBeInTheDocument();
   });
 
   it("personal-local restores a saved plan step to permissions without claiming an account", async () => {
@@ -954,6 +938,43 @@ describe("enterprise onboarding authentication", () => {
     );
   });
 
+  it.each(["control", "summary_first"])(
+    "honors a claimed participant grant on a fresh %s install",
+    async (variant) => {
+      mocks.enterprisePolicy.isManagedDeployment = false;
+      mocks.trialActivationVariant = variant;
+      onboardingData.trialActivationFreshInstall = true;
+      onboardingData.currentStep = "engine";
+      mocks.settings.user = {
+        id: "synthetic-participant",
+        token: "synthetic-participant-token",
+        has_payment_method: false,
+        entitlement_source: "manual",
+        subscription_plan: "pro",
+        app_entitled: true,
+        cloud_subscribed: true,
+        entitlement: {
+          active: true,
+          source: "manual",
+          plan: "pro",
+          checked_at: new Date().toISOString(),
+          current_period_end: new Date(Date.now() + 30 * 86400000).toISOString(),
+          features: { app: true, cloud: true },
+        },
+      };
+
+      render(<OnboardingPage />);
+      fireEvent.click(await screen.findByRole("button", { name: "finish engine" }));
+      fireEvent.click(await screen.findByRole("button", { name: "finish recommended setup" }));
+      fireEvent.click(await screen.findByRole("button", { name: /Find something/ }));
+
+      await waitFor(() => expect(mocks.completeOnboarding).toHaveBeenCalled());
+      expect(screen.queryByText("plan selection")).not.toBeInTheDocument();
+      expect(mocks.setOnboardingStep).not.toHaveBeenCalledWith("trial-activation-v1-summary");
+      expect(mocks.setOnboardingStep).not.toHaveBeenCalledWith("trial-activation-v1-paywall");
+    },
+  );
+
   it("never enrolls an upgraded free install after onboarding reset", async () => {
     mocks.enterprisePolicy.isManagedDeployment = false;
     mocks.trialActivationVariant = "summary_first";
@@ -1280,7 +1301,7 @@ describe("enterprise onboarding authentication", () => {
     );
   });
 
-  it("keeps a rejected enterprise account on login with the key alternative", () => {
+  it("keeps a rejected enterprise account on the account sign-in screen", () => {
     mocks.enterprisePolicy.authenticationState = "account";
     mocks.enterprisePolicy.authenticationError =
       "this account is not associated with the enterprise organization";
@@ -1292,8 +1313,8 @@ describe("enterprise onboarding authentication", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("regular sign in")).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /use enterprise key/i }),
-    ).toBeInTheDocument();
+      screen.queryByRole("button", { name: /use enterprise key/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("completes onboarding after permissions when enterprise app UI is hidden", async () => {
@@ -1422,6 +1443,7 @@ describe("enterprise onboarding authentication", () => {
     });
 
     afterEach(() => {
+      mocks.sdk?.persistence?.clear();
       mocks.sdk = null;
       vi.restoreAllMocks();
       vi.useRealTimers();
@@ -1546,6 +1568,33 @@ describe("enterprise onboarding authentication", () => {
       expect(mocks.capture).toHaveBeenCalledWith("trial_activation_assignment_failed", expect.objectContaining({
         reason: "timeout", stage: "waiting_for_response", response_count: 0, elapsed_ms: 5_000, outcome: "continue_setup",
       }), { send_instantly: true });
+    });
+
+    it("settles after machine-to-clerk identity sync without waiting_for_identity timeout", async () => {
+      syncPostHogIdentity(mocks.sdk!, {
+        analyticsId: "machine-1",
+        properties: { machine_analytics_id: "machine-1" },
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(5));
+      expect(requests).toHaveLength(0);
+
+      syncPostHogIdentity(mocks.sdk!, {
+        analyticsId: "machine-1",
+        clerkId: "clerk-1",
+        properties: { clerk_id: "clerk-1", machine_analytics_id: "machine-1" },
+      });
+      expect(mocks.sdk!.get_distinct_id()).toBe("clerk-1");
+
+      render(<OnboardingPage />);
+      await act(async () => vi.advanceTimersByTimeAsync(5));
+      expect(requests[0].data.distinct_id).toBe("clerk-1");
+      await respond(0, "summary_first");
+      await act(async () => vi.advanceTimersByTimeAsync(5));
+      expect(requests[1].data.distinct_id).toBe("clerk-1");
+      await respond(1, "summary_first");
+      expect(screen.getByText("engine")).toBeInTheDocument();
+      expect(window.sessionStorage.getItem(TRIAL_ACTIVATION_ASSIGNMENT_SESSION_KEY)).toBe("summary_first");
+      expect(mocks.capture).not.toHaveBeenCalledWith("trial_activation_assignment_failed", expect.anything(), expect.anything());
     });
 
     it("does not identify an opted-out user or use their machine assignment", async () => {

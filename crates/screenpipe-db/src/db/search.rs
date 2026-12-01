@@ -1202,9 +1202,10 @@ impl DatabaseManager {
             format!("WHERE {}", conditions.join(" AND "))
         };
 
-        // complete sql with group, order, limit and offset
+        // Group only tag-join duplicates. Distinct speech segments can share a
+        // chunk and offset_index, so grouping by those loses recorded speech.
         let sql = format!(
-            "{} {} GROUP BY audio_transcriptions.audio_chunk_id, audio_transcriptions.offset_index ORDER BY audio_transcriptions.timestamp {order_dir}, audio_transcriptions.audio_chunk_id {order_dir}, audio_transcriptions.offset_index {order_dir} LIMIT ? OFFSET ?",
+            "{} {} GROUP BY audio_transcriptions.id ORDER BY audio_transcriptions.timestamp {order_dir}, audio_transcriptions.audio_chunk_id {order_dir}, audio_transcriptions.offset_index {order_dir}, audio_transcriptions.id {order_dir} LIMIT ? OFFSET ?",
             base_sql,
             where_clause,
             order_dir = match order {
@@ -1542,6 +1543,20 @@ impl DatabaseManager {
             }
             None => Ok(None),
         }
+    }
+
+    /// Check whether an exact frame lacks a local media location. The privacy
+    /// read adapter can hide the locations of images awaiting release, so
+    /// use the recording owner for this boolean and never expose its paths.
+    pub async fn exact_frame_media_location_absent(
+        &self,
+        frame_id: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let owner = self.release_owner.as_deref().unwrap_or(self);
+        Ok(owner
+            .get_frame(frame_id)
+            .await?
+            .is_none_or(|(path, _, _)| path.is_empty()))
     }
 
     /// Get timestamp for a frame. Used for deep link navigation (screenpipe://frame/123).

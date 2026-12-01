@@ -30,17 +30,18 @@ describe("missing attached screenshots", () => {
     fireEvent.click(screen.getByRole("button", { name: `Open recording for ${stage.name}` }));
     await waitFor(() => expect(open).toHaveBeenCalledWith(preview.frameId, preview.timestamp));
   });
-  it("keeps attached images without a lookup", () => {
-    const load = vi.fn();
+  it("replaces legacy embedded previews with the recorder frame", async () => {
+    Object.defineProperty(URL, "revokeObjectURL", { value: vi.fn(), configurable: true });
+    const load = vi.fn().mockResolvedValue({ ...stage.screenshot!, dataUrl: "blob:original" });
     render(<WorkflowStepEvidence workflow={workflow} stage={stage} platform={{ loadWorkflowScreenshot: load } as unknown as WorkflowsPlatform} />);
-    expect(screen.getByRole("img")).toBeVisible();
-    expect(load).not.toHaveBeenCalled();
+    expect(await screen.findByRole("img")).toHaveAttribute("src", "blob:original");
+    expect(load).toHaveBeenCalledWith(stage.screenshot!.timestamp, stage.screenshot!.app, expect.any(AbortSignal), stage.screenshot!.frameId);
   });
   it("recovers the source image when a catalog refresh omits the attachment", async () => {
     const load = vi.fn().mockResolvedValue({ ...stage.screenshot!, visualVerified: false });
     const platform = { loadWorkflowScreenshot: load } as unknown as WorkflowsPlatform;
     const { rerender } = render(<WorkflowStepEvidence workflow={workflow} stage={stage} platform={platform} />);
-    expect(load).not.toHaveBeenCalled();
+    await screen.findByRole("img");
     rerender(<WorkflowStepEvidence workflow={workflow} stage={bare} platform={platform} />);
     expect(await screen.findByRole("img")).toHaveAttribute("src", stage.screenshot!.dataUrl);
     expect(screen.getByText(/Source screenshot/)).toBeVisible();
@@ -104,16 +105,16 @@ describe("missing attached screenshots", () => {
 });
 
 describe("step evidence media", () => {
-  it("shows all unique verified images, keeps independent sizing and opens the selected frame", async () => {
+  it("shows all unique images, selects without resizing and opens the selected frame", async () => {
     const second = { ...stage.screenshot!, frameId: 9002, timestamp: "2026-09-22T11:02:00Z" };
     const multi = { ...stage, screenshots: [stage.screenshot!, second, second, { ...second, frameId: 9003, visualVerified: false }] };
     const open = vi.fn().mockResolvedValue(undefined);
     render(<WorkflowStepEvidence workflow={workflow} stage={multi} platform={{ openCapturedMoment: open } as unknown as WorkflowsPlatform} />);
     expect(screen.getAllByRole("img")).toHaveLength(2);
-    expect(screen.getAllByRole("button", { name: /Reduce screenshot/ })).toHaveLength(2);
-    fireEvent.click(screen.getByRole("button", { name: `Reduce screenshot 1 for ${stage.name}` }));
-    expect(screen.getByRole("button", { name: `Enlarge screenshot 1 for ${stage.name}` })).toHaveAttribute("aria-expanded", "false");
-    expect(screen.getByRole("button", { name: `Reduce screenshot 2 for ${stage.name}` })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByRole("button", { name: /Select screenshot/ })).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: `Select screenshot 1 for ${stage.name}` }));
+    expect(screen.getByRole("button", { name: `Select screenshot 1 for ${stage.name}` })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: `Select screenshot 2 for ${stage.name}` })).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(screen.getByRole("button", { name: `Open recording 2 for ${stage.name}` }));
     await waitFor(() => expect(open).toHaveBeenCalledWith(second.frameId, second.timestamp));
   });
@@ -131,7 +132,7 @@ describe("step evidence media", () => {
   it("shows the verified screenshot large by default without a redundant source list", () => {
     render(<WorkflowStepEvidence workflow={workflow} stage={stage} platform={{} as WorkflowsPlatform} />);
     expect(screen.getByRole("img", { name: `Captured reference for ${stage.name}` })).toBeVisible();
-    expect(screen.getByRole("button", { name: `Reduce screenshot for ${stage.name}` })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: `Select screenshot for ${stage.name}` })).toHaveAttribute("aria-pressed", "false");
     expect(screen.queryByRole("button", { name: /sources?$/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: `Sources for ${stage.name}` })).not.toBeInTheDocument();
   });
@@ -199,4 +200,77 @@ describe("step evidence media", () => {
     await waitFor(() => expect(release).toHaveBeenCalledWith("https://fixture.invalid/late.mp4"));
     expect(screen.queryByLabelText("Local recording")).toBeNull();
   });
+});
+
+
+describe("recorder references", () => {
+  it("loads references lazily, retains them off screen, and releases them on unmount", async () => {
+    const observers = new Map<Element, (entries: { isIntersecting: boolean }[]) => void>();
+    vi.stubGlobal("IntersectionObserver", class {
+      callback: (entries: { isIntersecting: boolean }[]) => void;
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void) { this.callback = callback; }
+      observe(element: Element) { observers.set(element, this.callback); }
+      disconnect() {}
+    });
+    const revoke = vi.fn();
+    Object.defineProperty(URL, "revokeObjectURL", { value: revoke, configurable: true });
+    const first = { ...stage.screenshot!, dataUrl: "" };
+    const second = { ...first, frameId: 9002, timestamp: "2026-09-22T11:02:00Z" };
+    const load = vi.fn().mockImplementation(async (_timestamp, _app, _signal, id) => ({ ...(id === first.frameId ? first : second), dataUrl: `blob:${id}` }));
+    try {
+      const { container, unmount } = render(<WorkflowStepEvidence workflow={workflow} stage={{ ...stage, screenshot: null, screenshots: [first, second] }} platform={{ loadWorkflowScreenshot: load } as unknown as WorkflowsPlatform} />);
+      const figures = container.querySelectorAll("figure");
+      expect(load).not.toHaveBeenCalled();
+      act(() => observers.get(figures[0])!([{ isIntersecting: true }]));
+      await screen.findByRole("img");
+      expect(load).toHaveBeenCalledTimes(1);
+      act(() => observers.get(figures[0])!([{ isIntersecting: false }]));
+      expect(revoke).not.toHaveBeenCalled();
+      expect(load.mock.calls[0][2].aborted).toBe(false);
+      expect(screen.getByRole("img")).toHaveAttribute("src", `blob:${first.frameId}`);
+      act(() => observers.get(figures[1])!([{ isIntersecting: true }]));
+      await waitFor(() => expect(screen.getAllByRole("img")).toHaveLength(2));
+      expect(screen.getAllByRole("img")[1]).toHaveAttribute("src", "blob:9002");
+      expect(load).toHaveBeenCalledTimes(2);
+      unmount();
+      expect(revoke).toHaveBeenCalledWith(`blob:${first.frameId}`);
+      expect(revoke).toHaveBeenCalledWith("blob:9002");
+      expect(load.mock.calls.every(call => call[2].aborted)).toBe(true);
+    } finally { cleanup(); vi.unstubAllGlobals(); }
+  });
+
+  it("keeps another screenshot visible when one capture has expired", async () => {
+    const first = { ...stage.screenshot!, dataUrl: "" };
+    const second = { ...first, frameId: 9002 };
+    const load = vi.fn().mockImplementation(async (_timestamp, _app, _signal, id) => id === first.frameId ? null : { ...second, dataUrl: "blob:available" });
+    render(<WorkflowStepEvidence workflow={workflow} stage={{ ...stage, screenshot: null, screenshots: [first, second] }} platform={{ loadWorkflowScreenshot: load } as unknown as WorkflowsPlatform} />);
+    expect(await screen.findByText("This screenshot is no longer available.")).toBeVisible();
+    expect(await screen.findByRole("img")).toHaveAttribute("src", "blob:available");
+  });
+});
+
+it("selects, moves and deletes images through the authored layout without altering captures", () => {
+  const second = { ...stage.screenshot!, frameId: 9002, timestamp: "2026-09-22T11:02:00Z" };
+  const multi = { ...stage, screenshots: [stage.screenshot!, second] };
+  const change = vi.fn();
+  const { rerender } = render(<WorkflowStepEvidence workflow={workflow} stage={multi} platform={{} as WorkflowsPlatform} onImageLayoutChange={change} />);
+  const select = screen.getByRole("button", { name: `Select screenshot 2 for ${stage.name}` });
+  fireEvent.click(select);
+  expect(change).not.toHaveBeenCalled();
+  expect(screen.getByRole("toolbar", { name: "Selected image" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Move image up" }));
+  let layout = change.mock.lastCall![0];
+  expect(layout.order).toEqual([second.frameId, stage.screenshot!.frameId]);
+  rerender(<WorkflowStepEvidence workflow={workflow} stage={{ ...multi, imageLayout: layout }} platform={{} as WorkflowsPlatform} onImageLayoutChange={change} />);
+  fireEvent.click(screen.getByRole("button", { name: "Move image up" }));
+  layout = change.mock.lastCall![0];
+  expect(layout.beforeText).toBe(true);
+  fireEvent.keyDown(screen.getByRole("button", { name: `Select screenshot 1 for ${stage.name}` }), { key: "Delete" });
+  layout = change.mock.lastCall![0];
+  expect(layout.hidden).toEqual([second.frameId]);
+  rerender(<WorkflowStepEvidence workflow={workflow} stage={{ ...multi, imageLayout: layout }} platform={{} as WorkflowsPlatform} onImageLayoutChange={change} />);
+  expect(screen.getAllByRole("img")).toHaveLength(1);
+  expect(multi.screenshots).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Restore deleted images" }));
+  expect(change.mock.lastCall![0].hidden).toEqual([]);
 });

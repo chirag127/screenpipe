@@ -47,7 +47,7 @@ redistribution as a commercial service, or bypassing hosted authorization.
 
 ## Workflows integration preview
 
-The workspace menu in `/home` switches between Chat and Workflows. In the
+The workspace toggle in `/home` switches between Memory and Workflows. In the
 browser-mock build (`bun run dev:web`), Workflows uses synthetic data and its
 build-catalog action does not call the engine or an AI provider. Packaged builds
 use the main app's recorder, account, and app-local workflow storage.
@@ -61,6 +61,53 @@ deployments and the summary-first activation experiment keep their existing flow
 Mac shortcuts: `Cmd+B` toggles navigation; `Option+Cmd+B` toggles the assistant.
 Windows/Linux use `Ctrl+B` and `Ctrl+Alt+B`. Switching modes keeps both chat
 components mounted, but only the visible workspace handles its shortcuts.
+
+## Cloud workflows in desktop
+
+Workflows has a source selector. Enterprise builds default to Cloud workspace;
+consumer builds default to This device. The choice is saved in app settings.
+Cloud mode reads the existing `read:workflows` API using a configured team token,
+or the signed-in admin session plus the device license to identify its workspace.
+The device license alone cannot read cloud data. Employee sign-in without scoped
+workflow access shows an access message; this UI does not expand server permissions.
+
+Cloud mode displays generated SOP workflows and the discovered workflow inventory.
+Both sources render the shared Workflows navigation shell, catalog cards, filters,
+command palette and detail view. Cloud adds a read-only data adapter and processing
+status; it has no local model or analysis controls. Cloud context is unavailable
+until the API exposes it, and missing observation counts remain unknown.
+It disables local workflow schedules, stops active workflow jobs, and checks their
+status before reporting local analysis off. Older workflow schedules are included.
+It retries while the recorder reconnects. Recording, uploads, and unrelated tasks
+keep their existing settings. Returning to This device does not re-enable schedules;
+use Automatic updates when local analysis is wanted again.
+
+Browser-mock validation uses fictional workflows and never contacts the cloud or
+recorder. From the repository root, with `bun run dev:web` running:
+
+```sh
+CLOUD_WORKFLOWS_URL=http://127.0.0.1:1420 bun apps/screenpipe-workflows-web/scripts/eval-cloud-workflows.mjs
+```
+
+To verify enterprise entry from the main Home screen, start the browser-mock
+server with `NEXT_PUBLIC_SCREENPIPE_E2E=true bun run dev:web`, then run:
+
+```sh
+CLOUD_WORKFLOWS_URL=http://127.0.0.1:1420 bun apps/screenpipe-workflows-web/scripts/eval-enterprise-workflows-entry.mjs
+```
+
+This regression uses the existing fictional enterprise policy fixture. It checks
+the authentication gate, the Home workspace switcher, default cloud source,
+opening workflow steps, returning to Chat, and a denied cloud deep link. The
+enterprise build remains subject to the Workflows beta flag. These are browser
+checks; they do not establish packaged-app or live member authorization.
+
+The eval covers source switching, local updates staying off, workflow details,
+search, matching local/cloud sidebar bounds, collapse/reopen, keyboard navigation,
+the host light/dark setting, compact layout, empty results, and denied access. It selects themes through
+the app's Appearance settings. Known Next.js development warnings from that settings
+route are logged; development-tool badges are omitted from captures. The shared
+Workflows shell and local/cloud catalogs follow the resolved host light/dark theme.
 
 ## fast browser UI development
 
@@ -92,7 +139,7 @@ run this from the repository root:
 WORKFLOW_SCHEDULE_URL=http://127.0.0.1:1420 bun apps/screenpipe-workflows-web/scripts/eval-schedule-toggle.mjs
 ```
 
- The check exercises the real Chat/Workflows switcher, consent, persistence,
+ The check exercises the real Memory/Workflows switcher, consent, persistence,
 keyboard control, partial-save recovery and narrow layouts with fictional data.
 
 The default `ready` state also seeds a stateful Live View and canvas document.
@@ -237,3 +284,49 @@ SCREENPIPE_DEV_USE_PROD_DATA=1 bun run dev:tauri
 
 Release builds are never redirected, and the E2E harness keeps its own
 isolation (`e2e/helpers/app-launcher.ts`) unchanged.
+
+## Persistent sidebar announcements
+
+The existing PostHog `app-announcement` payload supports an opt-in card in the
+Home sidebar above the team/settings footer:
+
+```json
+{
+  "id": "workflows-sidebar-v1",
+  "surface": "sidebar",
+  "sidebarStyle": "card",
+  "kind": "news",
+  "title": "Turn your work into workflows",
+  "body": "Explore workflows built from your daily work.",
+  "image": {
+    "url": "https://docs.screenpi.pe/public/app-screenshots/home-home.png",
+    "alt": "Screenpipe workspace preview"
+  },
+  "cta": {
+    "label": "Explore workflows",
+    "route": "/home?mode=workflows"
+  }
+}
+```
+
+Cards have a separate dismiss button and ignore `autoDismissMs` and
+`dismissible: false`. Opening their CTA does not dismiss them. Without a CTA,
+clicking opens the existing details dialog; closing that dialog keeps the card.
+Explicit dismissal persists locally by announcement ID across app restarts.
+Reusing an ID preserves dismissal, while a new ID starts a new announcement.
+The flag must remain available and unexpired for the card to appear. Collapsing
+the sidebar hides it without dismissing it.
+
+The optional image uses the existing first-party HTTPS URL allowlist, requires
+alt text (up to 240 characters), sends no referrer, and falls back to a text card
+on invalid metadata or load failure. Markdown body media remains disabled.
+Omitting `sidebarStyle` preserves the compact sidebar row. Surveys always use
+that row and retain their existing submit/dismiss behavior. Other announcement
+surfaces are unchanged.
+
+Use `screenpipe-announcement-preview` in localStorage for browser-mock previews;
+this QA override intentionally ignores saved dismissal on reload. Remote
+per-ID persistence is covered by the hook tests. Target a compatible released
+client before configuring this payload in production: older clients show the
+compact sidebar row and keep their earlier CTA dismissal behavior. This source
+change alone does not activate or publish an announcement.

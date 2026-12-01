@@ -31,6 +31,7 @@ mod cancellable_query;
 mod db;
 #[cfg(test)]
 mod failpoint_vfs;
+pub mod planner_stats;
 mod recovery;
 mod sqlite_error;
 pub mod storage;
@@ -50,7 +51,7 @@ pub use db::{
     ActivityIntervalRecord, ActivityLedgerObservation, ActivityTaskDraft, DatabaseManager,
     DeleteTimeRangeResult, ImmediateTx, NewMeetingTranscriptSegment, SemanticActor,
     SemanticActorAlias, SemanticActorReference, SemanticAttachResult, SemanticCleanupResult,
-    SemanticContextQuery, SemanticFrameContext, SemanticProjectionWriteResult,
+    SemanticContextQuery, SemanticFrameContext, SemanticProjectionWriteResult, StarredSession,
     MEETING_END_REASON_AUTO_END, MEETING_END_REASON_EXPLICIT_STOP, MEETING_END_REASON_ROOM_CHANGED,
     MEETING_END_REASON_SHUTDOWN,
 };
@@ -59,6 +60,7 @@ pub use recovery::{
     verify_fresh_sqlite_recovery_candidate, DatabaseHealthError, QuarantineHealthProbe,
     RecoveryVerification,
 };
+pub use sqlite_error::database_error_diagnostic;
 /// Retry database availability without exhausting a permanent failure budget.
 pub const SQLITE_ACCESS_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -79,3 +81,6 @@ pub use write_queue::{
     request_write_resume, DatabaseRestartHook, DatabaseRestartReason, PersistentFailureHook,
     SyncTable, WriteQueueHealth, WRITE_LOCK_HELD_MESSAGE, WRITE_POOL_STARVED_MESSAGE,
 };
+
+pub use db::privacy_exports;
+pub use db::privacy_release;

@@ -28,6 +28,12 @@ test("process and setup failures cannot prove a regression or count as scored fa
     git("commit", "-qam", "Synthetic reference state");
     const fix = git("rev-parse", "HEAD");
     const controls = [
+      { id: "baseline-vitest-environment", baseline: "error", oracle: "pass", valid: false },
+      { id: "reference-vitest-environment", baseline: "fail", oracle: "error", valid: false },
+      { id: "vitest-environment-assertion", baseline: "fail", oracle: "pass", valid: true },
+      { id: "baseline-vitest-transform", baseline: "error", oracle: "pass", valid: false },
+      { id: "reference-vitest-transform", baseline: "fail", oracle: "error", valid: false },
+      { id: "vitest-transform-quoted-assertion", baseline: "fail", oracle: "pass", valid: true },
       { id: "baseline-playwright-load", baseline: "error", oracle: "pass", valid: false },
       { id: "reference-playwright-export", baseline: "fail", oracle: "error", valid: false },
       { id: "baseline-playwright-export-ansi", baseline: "error", oracle: "pass", valid: false },
@@ -35,6 +41,10 @@ test("process and setup failures cannot prove a regression or count as scored fa
       { id: "playwright-partial-run", baseline: "fail", oracle: "pass", valid: true },
       { id: "playwright-incomplete-diagnostic", baseline: "fail", oracle: "pass", valid: true },
       { id: "both-pass-playwright-diagnostic", baseline: "pass", oracle: "pass", valid: false },
+      { id: "baseline-vitest-mixed-collection", baseline: "error", oracle: "pass", valid: false },
+      { id: "reference-vitest-mixed-collection", baseline: "fail", oracle: "error", valid: false },
+      { id: "vitest-mixed-assertion", baseline: "fail", oracle: "pass", valid: true },
+      { id: "both-pass-vitest-mixed", baseline: "pass", oracle: "pass", valid: false },
       { id: "baseline-vitest-resolve", baseline: "error", oracle: "pass", valid: false },
       { id: "reference-vitest-resolve", baseline: "fail", oracle: "error", valid: false },
       { id: "baseline-vitest-resolve-ansi", baseline: "error", oracle: "pass", valid: false },
@@ -93,6 +103,18 @@ import assert from "node:assert/strict";
 const broken = readFileSync("state.txt", "utf8") === "broken";
 const id = process.env.SCREENPIPE_EVAL_CASE_ID;
 const affected = id.startsWith("baseline-") ? broken : !broken;
+if (((id === "baseline-vitest-environment" || id === "reference-vitest-environment") && affected) || (id === "vitest-environment-assertion" && broken)) {
+  process.stdout.write(" RUN v2.1.9 /synthetic\\n Test Files no tests\\n Tests no tests\\n Errors 1 error\\n");
+  process.stderr.write(" MISSING DEPENDENCY Cannot find dependency 'jsdom'\\nError: Cannot find package 'jsdom' imported from /synthetic/node_modules/vitest/dist/chunks/environment.js\\nSerialized Error: { code: 'ERR_MODULE_NOT_FOUND' }\\n");
+  if (id === "vitest-environment-assertion") process.stderr.write("AssertionError: preserved behavior failed\\n");
+  process.exit(1);
+} else if (id === "reference-vitest-environment" && broken) assert.fail("synthetic broken behavior");
+if ((id.includes("vitest-transform") && affected && id !== "vitest-transform-quoted-assertion") || (id === "vitest-transform-quoted-assertion" && broken)) {
+  process.stdout.write(" Test Files  1 failed (1)\\n      Tests  " + (id === "vitest-transform-quoted-assertion" ? "1 failed (1)" : "no tests") + "\\n");
+  process.stderr.write("Failed Suites 1\\nError: Transform failed with 1 error:\\n/synthetic/source.ts:2:5: ERROR: Unexpected token\\n");
+  if (id === "vitest-transform-quoted-assertion") process.stderr.write("AssertionError: actual differs\\n");
+  process.exit(1);
+}
 if (((id === "baseline-playwright-load" || id === "reference-playwright-export" || id === "baseline-playwright-export-ansi") && affected) ||
     (["playwright-quoted-assertion", "playwright-partial-run", "playwright-incomplete-diagnostic"].includes(id) && broken) || id === "both-pass-playwright-diagnostic") {
   let output = "Running 7 tests using 1 worker\\n";
@@ -106,6 +128,15 @@ if (((id === "baseline-playwright-load" || id === "reference-playwright-export" 
   if (id !== "playwright-incomplete-diagnostic") process.stderr.write("✗ Build failed in 1.2s\\n");
   process.exit(id === "both-pass-playwright-diagnostic" ? 0 : 1);
 } else if (id === "reference-playwright-export" && broken) assert.fail("synthetic broken behavior");
+else if ((id.endsWith("vitest-mixed-collection") && affected) || (id === "vitest-mixed-assertion" && broken) || id === "both-pass-vitest-mixed") {
+  process.stdout.write(" RUN v1.6.1 /synthetic\\nTest Files 1 failed | 2 passed (3)\\nTests 7 passed (7)\\n");
+  process.stderr.write('Failed Suites 1\\nError: Failed to resolve import "./missing" from "fixture.test.ts". Does the file exist?\\n');
+  if (id === "vitest-mixed-assertion") {
+    process.stdout.write("Test Files 2 failed | 1 passed (3)\\nTests 1 failed | 6 passed (7)\\n");
+    process.stderr.write("AssertionError: preserved behavior failed\\n");
+  }
+  process.exit(id === "both-pass-vitest-mixed" ? 0 : 1);
+} else if (id === "reference-vitest-mixed-collection" && broken) assert.fail("synthetic broken behavior");
 else if ((id.endsWith("vitest-resolve") && affected) || (id === "baseline-vitest-resolve-ansi" && broken) ||
     (["vitest-assertion-with-quoted-resolve", "node-assertion-with-quoted-resolve", "resolve-without-test-summary"].includes(id) && broken) || id === "both-pass-resolve-diagnostic") {
   const summary = "Test Files 1 failed (1)\\nTests no tests\\n";
@@ -187,7 +218,7 @@ else if (id === "baseline-syntax" && affected) {
   assert.fail("\\nError [ERR_MODULE_NOT_FOUND]: quoted diagnostic\\nSyntaxError: quoted diagnostic\\n    at quotedFixture");
 } else if (id === "both-pass-diagnostic-words") {
   console.error("Cannot find module; SyntaxError; command not found are fixture words");
-} else if ((id === "reference-vitest-resolve" || id === "reference-vitest-alias" || id === "reference-vitest-postcss" || id === "reference-rust-compile" || id === "reference-vitest-bun-build") && broken) assert.fail("synthetic broken behavior");
+} else if ((id === "reference-vitest-transform" || id === "reference-vitest-resolve" || id === "reference-vitest-alias" || id === "reference-vitest-postcss" || id === "reference-rust-compile" || id === "reference-vitest-bun-build") && broken) assert.fail("synthetic broken behavior");
 else process.exit(id === "intended-failure" && broken ? 1 : 0);
 `);
     const manifest = join(repo, "cases.json");
@@ -226,7 +257,7 @@ else process.exit(id === "intended-failure" && broken ? 1 : 0);
         if (control.id.endsWith("timeout")) expect(errored.grader_error).toContain("ETIMEDOUT");
       }
     }
-    const scored = invoke("scoring", "--mode", "baseline", "--case", "baseline-signal,baseline-missing-module,baseline-rust-compile,baseline-vitest-bun-build,baseline-vitest-resolve,baseline-playwright-load,baseline-playwright-export-ansi");
+    const scored = invoke("scoring", "--mode", "baseline", "--case", "baseline-vitest-environment,baseline-signal,baseline-missing-module,baseline-rust-compile,baseline-vitest-bun-build,baseline-vitest-resolve,baseline-playwright-load,baseline-playwright-export-ansi,baseline-vitest-mixed-collection");
     expect(scored.error).toBeUndefined();
     expect(scored.status).toBe(0);
     const summary = JSON.parse(readFileSync(join(repo, "scoring/summary.json"), "utf8"));
@@ -256,4 +287,68 @@ test("Playwright build classification requires complete unexecuted evidence", as
   expect(classifyGraderError({ ...build, stderr: "" })).toBeNull();
   expect(classifyGraderError({ ...build, stderr: build.stderr + "AssertionError: real behavior failed\n" })).toBeNull();
   expect(classifyGraderError({ ...build, status: 0 })).toBeNull();
+});
+
+
+test("Vitest collection classification preserves executed failures and requires diagnostics", async () => {
+  const { classifyGraderError } = await import("./grader-outcome.mjs");
+  const collection = {
+    status: 1,
+    stdout: " RUN v1.6.1 /synthetic\n Test Files 1 failed | 2 passed (3)\n Tests 7 passed (7)\n",
+    stderr: 'Failed Suites 1\nError: Failed to resolve import "./missing" from "fixture.test.ts". Does the file exist?\n',
+  };
+  expect(classifyGraderError(collection)).toBe("vitest_collection_error");
+  for (const summary of ["no tests", "7 passed | 2 skipped (9)", "2 skipped (2)"]) {
+    expect(classifyGraderError({ ...collection, stdout: collection.stdout.replace("7 passed (7)", summary) })).toBe("vitest_collection_error");
+  }
+  for (const diagnostic of [
+    "Error: Failed to load url ./missing (resolved id: ./missing). Does the file exist?",
+    "Error: Cannot find module '@/missing' imported from '/synthetic/fixture.test.ts'.",
+    "Error: [vitest] There was an error when mocking a module.\nCaused by: Error: Failed to load url ./missing. Does the file exist?",
+  ]) expect(classifyGraderError({ ...collection, stderr: "Failed Suites 1\n" + diagnostic + "\n" })).toBe("vitest_collection_error");
+  expect(classifyGraderError({ ...collection, stdout: "\x1b[31m" + collection.stdout + "\x1b[0m" })).toBe("vitest_collection_error");
+  for (const stdout of [
+    collection.stdout + "Tests 1 failed | 6 passed (7)\n",
+    collection.stdout.replace("Tests 7 passed (7)", "Tests 1 failed | 6 passed (7)"),
+    collection.stdout.replace("Tests 7 passed (7)", "Tests unknown"),
+    collection.stdout.replace("Tests 7 passed (7)", ""),
+    collection.stdout.replace("Test Files 1 failed | 2 passed (3)", "Test Files 3 passed (3)"),
+    collection.stdout + "AssertionError: actual did not equal expected\n",
+  ]) expect(classifyGraderError({ ...collection, stdout })).toBeNull();
+  for (const stderr of ["", "Failed Suites 1\nError: arbitrary failure\n", collection.stderr.replace("Failed Suites 1", ""), collection.stderr + "AssertionError: actual did not equal expected\n"]) {
+    expect(classifyGraderError({ ...collection, stderr })).toBeNull();
+  }
+  expect(classifyGraderError({ ...collection, status: 0 })).toBeNull();
+});
+
+test("Vitest transform diagnostics require unexecuted failure evidence", async () => {
+  const {classifyGraderError}=await import("./grader-outcome.mjs");
+  const error={status:1,signal:null,stdout:" Test Files  1 failed (1)\n      Tests  no tests\n",stderr:"Failed Suites 1\nError: Transform failed with 1 error:\n/synthetic/source.ts:2:5: ERROR: Unexpected token\n"};
+  expect(classifyGraderError(error)).toBe("vitest_transform_error");
+  expect(classifyGraderError({...error,stdout:error.stdout.replace("no tests","3 passed (3)")})).toBe("vitest_transform_error");
+  for(const summary of ["1 failed (1)","1 failed | 3 passed (4)","no tests\n      Tests  1 failed (1)"])
+    expect(classifyGraderError({...error,stdout:error.stdout.replace("no tests",summary)})).toBeNull();
+  for(const stderr of ["Failed Suites 1\nError: Transform failed with 1 error:\n",error.stderr.replace("Failed Suites 1", ""),error.stderr+"AssertionError: real assertion\n"])
+    expect(classifyGraderError({...error,stderr})).toBeNull();
+  expect(classifyGraderError({...error,status:0})).toBeNull();
+});
+
+
+test("Vitest missing environments require matching diagnostics and no executed tests", async () => {
+  const { classifyGraderError } = await import("./grader-outcome.mjs");
+  const setup = {
+    status: 1,
+    stdout: " RUN v2.1.9 /synthetic\n Test Files no tests\n Tests no tests\n Errors 1 error\n",
+    stderr: " MISSING DEPENDENCY Cannot find dependency 'jsdom'\nError: Cannot find package 'jsdom' imported from /synthetic/node_modules/vitest/dist/chunks/environment.js\nSerialized Error: { code: 'ERR_MODULE_NOT_FOUND' }\n",
+  };
+  expect(classifyGraderError(setup)).toBe("vitest_environment_error");
+  expect(classifyGraderError({ ...setup, stderr: setup.stderr.replaceAll("jsdom", "happy-dom") })).toBe("vitest_environment_error");
+  expect(classifyGraderError({ ...setup, stdout: "\x1b[31m" + setup.stdout + "\x1b[0m", stderr: "\x1b[31m" + setup.stderr + "\x1b[0m" })).toBe("vitest_environment_error");
+  for (const summary of ["1 failed (1)", "1 passed (1)", "1 skipped (1)", "no tests\n Tests 1 failed (1)"])
+    expect(classifyGraderError({ ...setup, stdout: setup.stdout.replace(" Tests no tests", " Tests " + summary) })).toBeNull();
+  for (const stdout of [setup.stdout.replace(" RUN v2.1.9 /synthetic\n", ""), setup.stdout.replace(" Errors 1 error\n", ""), setup.stdout.replace(" Test Files no tests", " Test Files 1 failed (1)"), setup.stdout + " Test Files 1 passed (1)\n", setup.stdout + "AssertionError: actual differs\n"])
+    expect(classifyGraderError({ ...setup, stdout })).toBeNull();
+  for (const stderr of ["", setup.stderr.replace("MISSING DEPENDENCY", "unknown"), setup.stderr.replace("package 'jsdom'", "package 'different'"), setup.stderr.replace("/vitest/", "/application/"), setup.stderr.replace("ERR_MODULE_NOT_FOUND", "OTHER_ERROR"), setup.stderr + "AssertionError: real failure\n"])
+    expect(classifyGraderError({ ...setup, stderr })).toBeNull();
+  expect(classifyGraderError({ ...setup, status: 0 })).toBeNull();
 });

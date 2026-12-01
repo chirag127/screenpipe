@@ -8,7 +8,7 @@
 
 use screenpipe_core::agents::pi::{
     apply_custom_provider_compat, screenpipe_cloud_models, PI_AI_PACKAGE, PI_NAMESPACE_DIR,
-    PI_PACKAGE, SCREENPIPE_API_URL, TINFOIL_SDK_VERSION,
+    PI_PACKAGE, REQUIRED_PI_EXTENSION_PACKAGE, SCREENPIPE_API_URL, TINFOIL_SDK_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -83,7 +83,6 @@ const TITLE_SESSION_PREFIX: &str = "__title:";
 /// Reserved namespace for temporary side chats. Keep in sync with
 /// `lib/chat/ephemeral-side-conversation.ts`.
 const EPHEMERAL_SIDE_CONVERSATION_PREFIX: &str = "temporary-side-chat-";
-const REQUIRED_PI_EXTENSION_PACKAGE: &str = "npm:pi-subagents";
 const CONVERSATION_HISTORY_OPEN: &str = "<conversation_history>";
 const CONVERSATION_HISTORY_CLOSE: &str = "</conversation_history>";
 const PI_INSTALL_ARGS: [&str; 2] = ["install", "--ignore-scripts"];
@@ -255,7 +254,8 @@ static REQUIRED_PI_PACKAGE_INSTALL_LOCK: std::sync::OnceLock<Mutex<()>> =
 static PI_EXTENSION_SAFE_MODE_PROJECTS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::OnceLock::new();
 
-const MANAGED_PI_EXTENSION_FILES: [&str; 9] = [
+const MANAGED_PI_EXTENSION_FILES: [&str; 10] = [
+    "answer-recovery.ts",
     "web-search.ts",
     "mcp-bridge.ts",
     "save-artifact.ts",
@@ -1828,6 +1828,13 @@ fn ensure_context_pruning_extension(project_dir: &str) -> Result<(), String> {
 /// makes that class of drift impossible; only the deliberately different
 /// web-search variant stays per-branch.
 fn ensure_shared_pi_extensions(project_dir: &str) -> Result<(), String> {
+    let ext_dir = Path::new(project_dir).join(".pi").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        ext_dir.join("answer-recovery.ts"),
+        include_str!("../assets/extensions/answer-recovery.ts"),
+    )
+    .map_err(|e| format!("Failed to install answer-recovery extension: {}", e))?;
     ensure_self_improvement_extension(project_dir)?;
     ensure_chat_control_extension(project_dir)?;
     ensure_context_usage_extension(project_dir)?;
@@ -1851,6 +1858,7 @@ fn ensure_shared_pi_extensions(project_dir: &str) -> Result<(), String> {
 /// The files [`ensure_shared_pi_extensions`] writes, for the parity assertion.
 #[cfg(test)]
 const SHARED_PI_EXTENSION_FILES: &[&str] = &[
+    "answer-recovery.ts",
     "self-improvement.ts",
     "chat-control.ts",
     "context-usage.ts",
@@ -1868,6 +1876,17 @@ fn ensure_workflow_feedback_extension(project_dir: &str) -> Result<(), String> {
     std::fs::write(ext_dir.join("workflow-feedback.ts"),
         include_str!("../../../../packages/workflows-ui/src/feedback-tool.ts"))
         .map_err(|e| format!("Failed to install feedback tool: {}", e))
+}
+
+fn ensure_workflow_video_extension(project_dir: &str) -> Result<(), String> {
+    let ext_dir = std::path::Path::new(project_dir).join(".pi").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    let skill_dir = std::path::Path::new(project_dir).join(".pi/skills/video-sop");
+    std::fs::create_dir_all(&skill_dir).map_err(|e| e.to_string())?;
+    std::fs::write(skill_dir.join("SKILL.md"), include_str!("../../../../packages/workflows-ui/skills/video-sop/SKILL.md")).map_err(|e| e.to_string())?;
+    std::fs::write(ext_dir.join("workflow-video.ts"),
+        include_str!("../../../../packages/workflows-ui/src/video-tool.ts"))
+        .map_err(|e| format!("Failed to install video editing tool: {}", e))
 }
 
 fn ensure_work_context_extension(project_dir: &str) -> Result<(), String> {
@@ -2982,6 +3001,10 @@ pub async fn pi_start_inner(
             .is_some_and(|tools| tools.iter().any(|tool| tool == "refine_workflow")) {
             ensure_workflow_feedback_extension(&project_dir)?;
         }
+        if provider_config.as_ref().and_then(|config| config.allowed_tools.as_ref())
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "edit_video_sop")) {
+            ensure_workflow_video_extension(&project_dir)?;
+        }
         // The form tool has a receiver only in explicitly scoped Context runs.
         if provider_config.as_ref().and_then(|config| config.allowed_tools.as_ref())
             .is_some_and(|tools| tools.iter().any(|tool| tool == "fill_work_context")) {
@@ -3606,6 +3629,12 @@ pub async fn pi_start_inner(
         if let Some(ref token) = user_token {
             cmd.env("SCREENPIPE_API_KEY", token);
         }
+    }
+
+    // The video skill invokes this binary's headless renderer. Credentials stay
+    // in the inherited account environment, never in a project or model prompt.
+    if provider_config.as_ref().is_some_and(|config| config.allowed_tools.as_ref().is_some_and(|tools| tools.iter().any(|tool| tool == "render_video_sop"))) {
+        cmd.env("SCREENPIPE_VIDEO_CLI", std::env::current_exe().map_err(|e| e.to_string())?);
     }
 
     // Pass local API config so the Pi agent can authenticate to the runtime local API.
@@ -5317,45 +5346,9 @@ fn is_required_pi_extension_package_source(source: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("pi-subagents"))
 }
 
-fn normalize_required_pi_extension_setting(
-    settings: &mut serde_json::Value,
-) -> Result<bool, String> {
-    if !settings.is_object() {
-        *settings = json!({});
-    }
-    let obj = settings
-        .as_object_mut()
-        .ok_or_else(|| "Pi settings must be a JSON object".to_string())?;
-    let packages = obj
-        .entry("packages".to_string())
-        .or_insert_with(|| json!([]));
-    if !packages.is_array() {
-        *packages = json!([]);
-    }
-    let entries = packages
-        .as_array_mut()
-        .ok_or_else(|| "Pi packages must be a JSON array".to_string())?;
-    let already_canonical = entries
-        .iter()
-        .filter(|package| {
-            package_source_string(package).is_some_and(is_required_pi_extension_package_source)
-        })
-        .count()
-        == 1
-        && entries
-            .iter()
-            .any(|package| package.as_str() == Some(REQUIRED_PI_EXTENSION_PACKAGE));
-    if already_canonical {
-        return Ok(false);
-    }
-    // Replace version-pinned or filtered object entries with the canonical,
-    // unrestricted package. A filtered `{ source, extensions: [...] }` entry
-    // can otherwise list pi-subagents while silently hiding its tool.
-    entries.retain(|package| {
-        !package_source_string(package).is_some_and(is_required_pi_extension_package_source)
-    });
-    entries.push(json!(REQUIRED_PI_EXTENSION_PACKAGE));
-    Ok(true)
+fn normalize_required_pi_extension_setting(settings: &mut serde_json::Value) -> Result<bool, String> {
+    screenpipe_core::agents::pi::normalize_required_pi_extension_setting(settings)
+        .map_err(|error| error.to_string())
 }
 
 fn ensure_required_pi_extension_setting() -> Result<(), String> {
@@ -5503,6 +5496,9 @@ fn valid_github_path_part(part: &str) -> bool {
 }
 
 fn pi_package_source_looks_installed(source: &str) -> bool {
+    if is_required_pi_extension_package_source(source) {
+        return get_pi_config_dir().is_ok_and(|dir| required_pi_extension_is_installed(&dir));
+    }
     if let Some(package_name) = npm_package_name_from_source(source) {
         if let Ok(config_dir) = get_pi_config_dir() {
             return config_dir
@@ -5514,24 +5510,6 @@ fn pi_package_source_looks_installed(source: &str) -> bool {
     }
 
     true
-}
-
-fn ensure_pi_package_manager_settings(bun: &str) -> Result<(), String> {
-    let mut settings = read_pi_settings()?;
-    if !settings.is_object() {
-        settings = json!({});
-    }
-
-    let obj = settings
-        .as_object_mut()
-        .ok_or_else(|| "Pi settings must be a JSON object".to_string())?;
-
-    if !obj.contains_key("npmCommand") {
-        obj.insert("npmCommand".to_string(), json!([bun]));
-        write_pi_settings(&settings)?;
-    }
-
-    Ok(())
 }
 
 fn package_command_failure(action: &str, output: &Output) -> String {
@@ -5589,7 +5567,11 @@ fn prepend_to_command_path(cmd: &mut Command, path: &Path) {
 
 fn run_pi_package_command_blocking(args: Vec<String>) -> Result<(), String> {
     let (bun, pi_path) = ensure_pi_cli_for_package_command()?;
-    ensure_pi_package_manager_settings(&bun)?;
+    screenpipe_core::agents::pi::ensure_pi_package_manager_settings(
+        &get_pi_config_dir()?,
+        &bun,
+    )
+    .map_err(|error| format!("Failed to update Pi package-manager settings: {error}"))?;
 
     let project_dir = screenpipe_core::paths::default_screenpipe_data_dir().join("pi-chat");
     std::fs::create_dir_all(&project_dir)
@@ -5621,18 +5603,34 @@ async fn run_pi_package_command(args: Vec<String>) -> Result<(), String> {
         .map_err(|e| format!("Pi package command panicked: {}", e))?
 }
 
+fn required_pi_extension_is_installed(config_dir: &Path) -> bool {
+    let manifest = config_dir.join("npm/node_modules/pi-subagents/package.json");
+    let installed = std::fs::read(manifest)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    installed
+        .as_ref()
+        .and_then(|value| value.get("version"))
+        .and_then(|v| v.as_str())
+        == REQUIRED_PI_EXTENSION_PACKAGE.strip_prefix("npm:pi-subagents@")
+}
+
 async fn ensure_required_pi_extension_package() -> Result<(), String> {
     let lock = REQUIRED_PI_PACKAGE_INSTALL_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().await;
     ensure_required_pi_extension_setting()?;
-    if pi_package_source_looks_installed(REQUIRED_PI_EXTENSION_PACKAGE) {
+    if required_pi_extension_is_installed(&get_pi_config_dir()?) {
         return Ok(());
     }
     run_pi_package_command(vec![
         "install".to_string(),
         REQUIRED_PI_EXTENSION_PACKAGE.to_string(),
     ])
-    .await
+    .await?;
+    if !required_pi_extension_is_installed(&get_pi_config_dir()?) {
+        return Err(format!("Required Pi extension was not installed: {}", REQUIRED_PI_EXTENSION_PACKAGE));
+    }
+    Ok(())
 }
 
 async fn stop_idle_pi_sessions_for_package_change(state: &PiState) -> Result<(), String> {
@@ -5675,6 +5673,11 @@ pub async fn pi_install_extension_package(
     source: String,
 ) -> Result<Vec<PiExtensionPackage>, String> {
     let source = validate_pi_extension_package_source(&source)?;
+    let source = if is_required_pi_extension_package_source(&source) {
+        REQUIRED_PI_EXTENSION_PACKAGE.to_string()
+    } else {
+        source
+    };
     stop_idle_pi_sessions_for_package_change(&state).await?;
     run_pi_package_command(vec!["install".to_string(), source]).await?;
     stop_idle_pi_sessions_for_package_change(&state).await?;
@@ -6613,9 +6616,24 @@ mod tests {
         assert!(super::normalize_required_pi_extension_setting(&mut settings).unwrap());
         assert_eq!(
             settings["packages"],
-            json!(["npm:other-tool", "npm:pi-subagents"])
+            json!(["npm:other-tool", super::REQUIRED_PI_EXTENSION_PACKAGE])
         );
         assert!(!super::normalize_required_pi_extension_setting(&mut settings).unwrap());
+    }
+
+    #[test]
+    fn required_subagents_install_check_rejects_incompatible_or_broken_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let package_dir = dir.path().join("npm/node_modules/pi-subagents");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        assert!(!super::required_pi_extension_is_installed(dir.path()));
+        for manifest in [r#"{"version":"0.78.0"}"#, "invalid", "{}"] {
+            std::fs::write(package_dir.join("package.json"), manifest).unwrap();
+            assert!(!super::required_pi_extension_is_installed(dir.path()));
+        }
+        let version = super::REQUIRED_PI_EXTENSION_PACKAGE.rsplit('@').next().unwrap();
+        std::fs::write(package_dir.join("package.json"), json!({"version":version}).to_string()).unwrap();
+        assert!(super::required_pi_extension_is_installed(dir.path()));
     }
 
     #[test]

@@ -2,6 +2,8 @@
 // https://screenpipe.com
 import { desktopQuestionnaireVoice } from "./questionnaire-voice";
 import { workflowModelPreference } from "./model-choice";
+import { save } from "@tauri-apps/plugin-dialog";
+import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { desktopGuides } from "./guides";
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -19,6 +21,8 @@ import {
   saveWorkflowSkill,
 } from "./runtime";
 import {
+  listSkillDraftsFromDisk,
+  saveSkillDraftToDisk,
   isStoredWorkflowAnalysis,
   loadWorkflowAnalysisFromDisk,
   loadWorkProfileFromDisk,
@@ -165,6 +169,21 @@ export const desktopWorkflowsPlatform: WorkflowsPlatform = {
   generateWorkflowSkill,
   saveWorkflowSkill,
   guides: desktopGuides,
+  library: {
+    downloadDocument: async (content, filename) => {
+      const path = await save({ defaultPath: filename, filters: [{ name: "Markdown", extensions: ["md"] }] });
+      if (!path) return false;
+      await writeTextFile(path, content);
+      return true;
+    },
+    listSkillDrafts: listSkillDraftsFromDisk,
+    saveSkillDraft: saveSkillDraftToDisk,
+    listInstalledSkills: async () => {
+      const result = await commands.listImportedSkills();
+      if (result.status === "error") throw new Error(result.error);
+      return result.data;
+    },
+  },
   openAccount: async () => {
     const result = await commands.openLoginWindow(null, "sign-up");
     if (result.status !== "ok") throw new Error(result.error);

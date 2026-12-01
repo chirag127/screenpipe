@@ -17,6 +17,7 @@ import {
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import posthog from "posthog-js";
 import { cacheAnalyticsId, cacheAnalyticsEnabled } from "@/lib/analytics-id";
+import { syncPostHogIdentity } from "@/lib/posthog-identity";
 import { captureSettingsChange } from "@/lib/analytics/settings-change";
 import { resolveTelemetryDisabledByEnv, shouldIdentifyInPostHog } from "@/lib/telemetry-env";
 import { User } from "../utils/tauri";
@@ -38,14 +39,11 @@ import {
 	applyManagedOverrides,
 	type ManagedSettingValue,
 } from "./managed-settings";
-import { isResolvedConsumerBuild } from "./use-is-enterprise-build";
 import {
-	clearLegacyUserGoalCategory,
-	DEFAULT_USER_GOAL_CATEGORY,
-	normalizeUserGoalCategory,
-	readLegacyUserGoalCategory,
-	type UserGoalCategory,
-} from "@/lib/live-views/onboarding-activation";
+	invalidateEnterpriseBuildStatus,
+	isResolvedConsumerBuild,
+	resolveEnterpriseBuild,
+} from "./use-is-enterprise-build";
 import {
 	cloneLocalDesktopRemotePolicy,
 	LOCAL_DESKTOP_REMOTE_POLICY,
@@ -197,6 +195,13 @@ export interface ChatMessage {
  *                    rather than "Recents". */
 export type ConversationKind = "chat" | "pipe-watch" | "pipe-run";
 
+/** Portable defaults explicitly recorded by the source transcript. */
+export interface ImportedAgentConfig {
+	model?: string;
+	reasoningEffort?: string;
+	modeId?: string;
+}
+
 /** The client surface that hosted an imported agent conversation. */
 export type AgentHarness = "terminal" | "cursor" | "github-copilot" | "screenpipe";
 
@@ -222,6 +227,7 @@ export interface ChatConversation {
 		importedAt: number;
 		/** Optional when the transcript exposes which client hosted the run. */
 		harness?: AgentHarness;
+		config?: ImportedAgentConfig;
 	};
 	/** User pinned this conversation in the chat sidebar — keeps it at the top.
 	 *  Persists across app restarts via the on-disk conversation file. */
@@ -296,6 +302,9 @@ export interface ChatHistoryStore {
 // Extend SettingsStore with fields added before Rust types are regenerated
 export type Settings = SettingsStore & {
 	/** Explicit consent on this device. Content is never stored in this field. */
+	workflowSource?: "device" | "cloud";
+	/** One-time local workflow processing choice when opening the cloud view. */
+	cloudWorkflowProcessingPromptSeen?: boolean;
 	workflowSharingPromptSeen?: Record<string, string>;
 	workflowSharing?: { accountId: string; epoch: string; enabledAt: number; priorBackend: "local" | "tinfoil" } | null;
 	/** Enable account data sync for this device. Default false. */
@@ -317,7 +326,6 @@ export type Settings = SettingsStore & {
 	/** Native account allowance backoff; null clears it for an explicit retry. */
 	activitiesQuotaPause?: { context: string; code: string; retry_at: string | null } | null;
 	/** Goal used to prioritize the Home cards. Persisted in store.bin. */
-	userGoalCategory?: UserGoalCategory;
 	/** Where the user says they found screenpipe, answered once during setup.
 	 *  A fixed enum from the onboarding step — never free text. */
 	acquisitionSource?: string;
@@ -340,6 +348,7 @@ export type Settings = SettingsStore & {
 	categoryOwnedFilters?: { apps: string[]; domains: string[] };
 	searchShortcut?: string;
 	lockVaultShortcut?: string;
+	starSessionShortcut?: string;
 	/** When true, audio devices follow system default and auto-switch on changes */
 	useSystemDefaultAudio?: boolean;
 	/** Enable AI workflow event detection (cloud, triggers event-based pipes) */
@@ -394,12 +403,7 @@ export type Settings = SettingsStore & {
 	openaiCompatibleHeaders?: Record<string, string>;
 	/** Send raw WAV audio instead of MP3 to OpenAI-compatible endpoint */
 	openaiCompatibleRawAudio?: boolean;
-	/** Let Pi / Claude Code call the confidential cloud enclave
-	 * (Gemma 4 E4B inside an attested Tinfoil CVM) to analyze audio,
-	 * video frames, and images from screenpipe data. Default true. When
-	 * false, the "Cloud audio + video + image analysis" section is
-	 * stripped from `~/.claude/skills/screenpipe-api/SKILL.md` so agents
-	 * literally cannot see the endpoint and won't try to call it. */
+	/** @deprecated Retained only to read old settings. Cloud media analysis is retired. */
 	cloudMediaAnalysisEnabled?: boolean;
 	/** Filter music-dominant audio before transcription (reduces Spotify/YouTube music noise) */
 	filterMusic?: boolean;
@@ -415,9 +419,9 @@ export type Settings = SettingsStore & {
 	hideAppInScreenShare?: boolean;
 	/** Pause all screen capture when a DRM-protected streaming app (Netflix, Disney+, etc.) or a remote-desktop client (Omnissa/VMware Horizon) is focused — they blank their windows during screen recording */
 	pauseOnDrmContent?: boolean;
-	/** Skip clipboard capture in the UI recorder (events + content). Defaults to true (clipboard capture OFF) — passwords / API keys often pass through the clipboard, so it's opt-in. */
+	/** Skip clipboard capture in the UI recorder (events + content). Defaults to false in enterprise builds and true in consumer builds. */
 	disableClipboardCapture?: boolean;
-	/** Skip keyboard / typed-text capture in the UI recorder. Defaults to true (keyboard capture OFF) — the a11y tree + OCR still capture on-screen text, this only drops the raw keystroke stream where secrets get typed. */
+	/** Skip keyboard / typed-text capture in the UI recorder. Defaults to false in enterprise builds and true in consumer builds. */
 	disableKeyboardCapture?: boolean;
 	/** Skip mouse-click rows in the UI recorder. Defaults to false (click capture ON) — clicks carry no text payload and drive workflow/task mining. Clicks still wake event-driven capture when disabled. */
 	disableClickCapture?: boolean;
@@ -726,7 +730,6 @@ let DEFAULT_SETTINGS: Settings = {
 			activitiesEnabled: false,
 			activitiesIntervalMinutes: 15,
 			aiPresets: makeDefaultPresets(false) as any,
-			userGoalCategory: DEFAULT_USER_GOAL_CATEGORY,
 			// Native startup persists the device identity before opening a webview.
 			deviceId: "",
 			deepgramApiKey: "",
@@ -742,11 +745,8 @@ let DEFAULT_SETTINGS: Settings = {
 			monitorIds: ["default"],
 			audioDevices: ["default"],
 			useSystemDefaultAudio: true,
-			// Default ON (#3819): this is the lightweight hot-path regex redaction
-			// in screenpipe-core (emails, phone numbers, SSNs, card numbers, API
-			// keys, etc.) — NOT the heavy async AI model (asyncPiiRedaction stays
-			// off, so no ~2.8GB model download). Privacy-by-default for new installs;
-			// existing users keep whatever they already chose.
+			// Basic regex redaction stays on for new desktop installs.
+			// Enterprise AI defaults are selected in createDefaultSettingsObject.
 			usePiiRemoval: true,
 			port: 3030,
 			dataDir: "default",
@@ -811,8 +811,10 @@ let DEFAULT_SETTINGS: Settings = {
 			showChatShortcut: "Control+Super+L",
 			searchShortcut: "Control+Super+K",
 			lockVaultShortcut: "Super+Shift+L",
+			starSessionShortcut: "Control+Super+B",
 			disableVision: false,
 			disableScreenshots: false,
+			focusedWindowScreenshots: false,
 			enableSemanticContext: true,
 			remoteControlPreferences: {
 				...NEW_INSTALL_REMOTE_CONTROL_PREFERENCES,
@@ -832,6 +834,7 @@ let DEFAULT_SETTINGS: Settings = {
 			disableTimeline: false,
 			firstRunGuideDone: false,
 			videoQuality: "balanced",
+			recordingDetail: "auto",
 			transcriptionMode: "batch",
 			cloudArchiveEnabled: false,
 			cloudArchiveRetentionDays: 7,
@@ -870,7 +873,7 @@ let DEFAULT_SETTINGS: Settings = {
 			fontSize: "16px",
 		};
 
-export function createDefaultSettingsObject(): Settings {
+export function createDefaultSettingsObject(isEnterprise = false): Settings {
 	try {
 		const p = platform();
 		DEFAULT_SETTINGS.platform = p;
@@ -882,6 +885,7 @@ export function createDefaultSettingsObject(): Settings {
 		DEFAULT_SETTINGS.searchShortcut = p === "windows" ? "Alt+K" : "Control+Super+K";
 		DEFAULT_SETTINGS.startAudioShortcut = p === "windows" ? "Alt+Shift+A" : "Control+Super+A";
 		DEFAULT_SETTINGS.stopAudioShortcut = p === "windows" ? "Alt+Shift+Z" : "Control+Super+Z";
+		DEFAULT_SETTINGS.starSessionShortcut = p === "windows" ? "Alt+Shift+B" : "Control+Super+B";
 		DEFAULT_SETTINGS.lockVaultShortcut = p === "windows" ? "Ctrl+Shift+L" : "Super+Shift+L";
 
 		if (p === "windows") {
@@ -891,12 +895,17 @@ export function createDefaultSettingsObject(): Settings {
 		if (p === "linux") {
 			DEFAULT_SETTINGS.overlayMode = "window";
 		}
-
-		return DEFAULT_SETTINGS;
 	} catch (e) {
-		// Fallback if platform detection fails
-		return DEFAULT_SETTINGS;
+		// Keep platform-independent defaults if platform detection fails.
 	}
+	return Object.assign({}, DEFAULT_SETTINGS, {
+		disableClipboardCapture: !isEnterprise,
+		disableKeyboardCapture: !isEnterprise,
+		asyncPiiRedaction: isEnterprise,
+		requirePiiCompletion: false,
+		asyncImagePiiRedaction: isEnterprise,
+		piiBackend: isEnterprise ? "tinfoil" : "local",
+	});
 }
 
 export function normalizeSettingsArrays(settings: Settings): boolean {
@@ -906,7 +915,9 @@ export function normalizeSettingsArrays(settings: Settings): boolean {
 	};
 	let changed = false;
 	const presets = settings.aiPresets;
-	if (!Array.isArray(presets) || presets.length === 0) {
+	const managedAiPolicy = settings.enterpriseAiPresetPolicy;
+	const nativeManagedAi = managedAiPolicy && typeof managedAiPolicy === "object" && !Array.isArray(managedAiPolicy) && managedAiPolicy.version === 2;
+	if (!Array.isArray(presets) || (presets.length === 0 && !nativeManagedAi)) {
 		settings.aiPresets = [defaults.aiPresets[0]] as any;
 		changed = true;
 	}
@@ -1098,29 +1109,40 @@ async function activeManagedValues(
 
 // Store utilities similar to Cap's implementation
 function createSettingsStore() {
-	const get = async (): Promise<Settings> => {
+	const get = async (persistMigrations = true): Promise<Settings> => {
 		const store = await getStore();
 		const settings = await store.get<Settings>("settings");
+		// Existing explicit choices do not need a build-identity lookup.
+		const needsBuildDefaults = !settings
+			|| settings.disableClipboardCapture === undefined
+			|| settings.disableKeyboardCapture === undefined
+			|| settings.asyncPiiRedaction === undefined
+			|| settings.asyncImagePiiRedaction === undefined
+			|| settings.piiBackend === undefined;
+		const defaults = createDefaultSettingsObject(
+			needsBuildDefaults ? await resolveEnterpriseBuild() : false,
+		);
 		if (!settings) {
-			return createDefaultSettingsObject();
+			return defaults;
 		}
 
 		// #3943: re-hydrate the cloud token that no longer persists in store.bin.
 		await hydrateCloudToken(settings);
 
 		let needsUpdate = normalizeSettingsArrays(settings);
+		for (const key of ["disableClipboardCapture", "disableKeyboardCapture", "asyncPiiRedaction", "asyncImagePiiRedaction", "requirePiiCompletion"] as const) {
+			if (settings[key] === undefined) {
+				settings[key] = defaults[key];
+				needsUpdate = true;
+			}
+		}
+
+		if (settings.piiBackend === undefined) {
+			settings.piiBackend = defaults.piiBackend;
+			needsUpdate = true;
+		}
 
 		// Migration: Ensure existing users have deviceId for free tier tracking
-		const existingUserGoal = normalizeUserGoalCategory(
-			settings.userGoalCategory,
-		);
-		const shouldMigrateUserGoal = existingUserGoal === null;
-		if (shouldMigrateUserGoal) {
-			settings.userGoalCategory = readLegacyUserGoalCategory();
-			needsUpdate = true;
-		} else {
-			settings.userGoalCategory = existingUserGoal;
-		}
 		if (!settings.deviceId) {
 			settings.deviceId = crypto.randomUUID();
 			needsUpdate = true;
@@ -1277,6 +1299,11 @@ function createSettingsStore() {
 			needsUpdate = true;
 		}
 
+		if (!settings.starSessionShortcut?.trim()) {
+			settings.starSessionShortcut = platform() === "windows" ? "Alt+Shift+B" : "Control+Super+B";
+			needsUpdate = true;
+		}
+
 		// Migration: Fill empty showChatShortcut with platform default
 		if (!settings.showChatShortcut || settings.showChatShortcut.trim() === "") {
 			const p = platform();
@@ -1423,25 +1450,24 @@ function createSettingsStore() {
 			}
 
 		// Save migrations if needed
-		if (needsUpdate) {
+		if (needsUpdate && persistMigrations) {
 			await setSettingsStripped(store, settings);
 			await saveAndEncrypt(store);
 		}
 
-		// Remove browser-only values only after the durable app setting exists.
-		// This makes the migration one-shot without risking data loss on a failed
-		// settings write.
-		if (shouldMigrateUserGoal) clearLegacyUserGoalCategory();
-
 		return settings;
 	};
 
-	const set = (value: Partial<Settings>) =>
+	const set = (value: Partial<Settings>, isCurrent = () => true) =>
 		enqueueSettingsStoreWrite(async () => {
+			if (!isCurrent()) return;
 			assertValidAiPresetUpdate(value);
 			const store = await getStore();
-			const current = await get();
+			// Merge first, then persist once. Writing migrations here would mirror
+			// the preceding account token while a sign-out is clearing it.
+			const current = await get(false);
 			const managedValues = await activeManagedValues(current);
+			if (!isCurrent()) return;
 			if (current.workflowSharing && value.workflowSharing !== null && value.piiBackend !== undefined && value.piiBackend !== "tinfoil") {
 				throw new Error("Turn off Workflows sharing before changing cloud redaction.");
 			}
@@ -1472,7 +1498,7 @@ function createSettingsStore() {
 			const current = await get();
 			const managedValues = await activeManagedValues(current);
 			const defaults = applyManagedOverrides(
-				{ ...createDefaultSettingsObject(), deviceId: current.deviceId } as Record<string, unknown>,
+				{ ...createDefaultSettingsObject(await resolveEnterpriseBuild()), deviceId: current.deviceId } as Record<string, unknown>,
 				managedValues
 			) as Settings;
 			if (managedValues) defaults.enterpriseManagedSettings = managedValues;
@@ -1483,7 +1509,7 @@ function createSettingsStore() {
 	const resetSetting = async <K extends keyof Settings>(key: K) => {
 		if (key === "deviceId") return;
 		const current = await get();
-		const defaultValue = createDefaultSettingsObject()[key];
+		const defaultValue = createDefaultSettingsObject(await resolveEnterpriseBuild())[key];
 		await set({ [key]: defaultValue } as Partial<Settings>);
 	};
 
@@ -1496,7 +1522,7 @@ function createSettingsStore() {
 			let seq = 0;
 			return store.onKeyChange("settings", async (newValue: Settings | null | undefined) => {
 				const mySeq = ++seq;
-				const next = await hydrateCloudToken(newValue || createDefaultSettingsObject());
+				const next = await hydrateCloudToken(newValue || createDefaultSettingsObject(await resolveEnterpriseBuild()));
 				normalizeSettingsArrays(next);
 				if (mySeq === seq) callback(next);
 			});
@@ -1555,7 +1581,11 @@ interface SettingsContextType {
 	resetSettings: () => Promise<void>;
 	resetSetting: <K extends keyof Settings>(key: K) => Promise<void>;
 	reloadStore: () => Promise<void>;
-	loadUser: (token: string, verify?: boolean) => Promise<void>;
+	loadUser: (
+		token: string,
+		verify?: boolean,
+		options?: { claimDevice?: boolean },
+	) => Promise<void>;
 	getDataDir: () => Promise<string>;
 	isSettingsLoaded: boolean;
 	loadingError: string | null;
@@ -1613,8 +1643,24 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
 		loadSettings();
 
-		// Listen for changes
+		// Native mode follows persisted account truth, including changes from
+		// another window. Invalidate before managed settings can be edited.
+		const modeKey = (user: Settings["user"]) => {
+			const entitlement = user?.entitlement;
+			const source = entitlement && typeof entitlement === "object" && !Array.isArray(entitlement)
+				? entitlement.source : null;
+			return JSON.stringify([
+				user?.id, user?.enterprise_account,
+				getLocalPlanPolicy(user as any), source,
+			]);
+		};
+		let previousUser = modeKey(settings.user);
 		const unsubscribe = settingsStore.listen((newSettings) => {
+			const nextUser = modeKey(newSettings.user);
+			if (nextUser !== previousUser) {
+				previousUser = nextUser;
+				invalidateEnterpriseBuildStatus();
+			}
 			setSettings(newSettings);
 		});
 
@@ -1768,12 +1814,6 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
 		const identifyNow = () => {
 			const clerkId = settings.user?.clerk_id || undefined;
-			const distinctId = clerkId || settings.analyticsId;
-
-			if (clerkId) {
-				try { posthog.alias(clerkId); } catch {}
-			}
-
 			const baseProps = {
 				email: settings.user?.email,
 				name: settings.user?.name,
@@ -1791,11 +1831,19 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 			getVersion()
 				.then((appVersion) => {
 					if (cancelled) return;
-					posthog.identify(distinctId, { ...baseProps, app_version: appVersion });
+					syncPostHogIdentity(posthog, {
+						analyticsId: settings.analyticsId,
+						clerkId,
+						properties: { ...baseProps, app_version: appVersion },
+					});
 				})
 				.catch(() => {
 					if (cancelled) return;
-					posthog.identify(distinctId, baseProps);
+					syncPostHogIdentity(posthog, {
+						analyticsId: settings.analyticsId,
+						clerkId,
+						properties: baseProps,
+					});
 				});
 		};
 
@@ -1873,7 +1921,8 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 		applyFontSize(settings.fontSize);
 	}, [settings.fontSize]);
 
-	const updateSettings = async (updates: Partial<Settings>) => {
+	const updateSettings = async (updates: Partial<Settings>, isCurrent = () => true) => {
+		if (!isCurrent()) return;
 		if (settingsRef.current.workflowSharing && updates.workflowSharing !== null &&
 			updates.piiBackend !== undefined && updates.piiBackend !== "tinfoil") {
 			throw new Error("Turn off Workflows sharing before changing cloud redaction.");
@@ -1912,7 +1961,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 			emit("screenpipe-auth-signout").catch(() => {});
 		}
 		try {
-			await settingsStore.set(updates);
+			await settingsStore.set(updates, isCurrent);
 		} catch (error) {
 			// Do not let an older failed write overwrite a newer optimistic click.
 			// The queued newer write (and its store event) owns reconciliation.
@@ -1976,7 +2025,11 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 		return `${homeDirPath}/.screenpipe`;
 	};
 
-	const loadUser = async (token: string, verify = false) => {
+	const loadUser = async (
+		token: string,
+		verify = false,
+		options?: { claimDevice?: boolean },
+	) => {
 		// Every background verifier funnels through loadUser. E2E account fixtures
 		// already contain their scenario's exact server response, and their tokens
 		// must never be sent to the production account API. Check this webview's
@@ -2015,6 +2068,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 			}
 		};
 		try {
+			const requestStartedAt = Date.now();
 			const response = await fetch(
 				screenpipeWebUrl("/api/user", "https://screenpipe.com"),
 				{
@@ -2024,8 +2078,17 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 					},
 					// verify=true asks the server to consult Stripe directly (used by the
 					// entitlement gate right after purchase); normal polls omit it to keep
-					// the hot path off Stripe.
-					body: JSON.stringify({ token, ...(verify ? { verify: true } : {}) }),
+					// the hot path off Stripe. device_id enables per-plan active device
+					// tracking and eviction enforcement on the server.
+					body: JSON.stringify({
+						token,
+						prefer_workspace: true,
+						...(verify ? { verify: true } : {}),
+						...(settingsRef.current.deviceId
+							? { device_id: settingsRef.current.deviceId }
+							: {}),
+						...(options?.claimDevice ? { claim_device: true } : {}),
+					}),
 				},
 			);
 
@@ -2066,13 +2129,14 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 				throw new Error("account session was rejected by the server");
 			}
 
-			const userData = normalizeAppUser(data.user, token) as User;
+			const userData = normalizeAppUser(data.user, token, requestStartedAt) as User;
 			const localPlanPolicy = getLocalPlanPolicy(userData as any);
 			if (localPlanPolicy === "unknown") {
 				// Preserve the authenticated identity so the user can retry, but
 				// replace any cached paid state with this unknown state immediately.
 				// setCloudToken then refreshes the native PipeManager's safe cap.
-				await updateSettings({ user: userData });
+				await updateSettings({ user: userData }, requestStillCurrent);
+				if (!requestStillCurrent()) return;
 				try {
 					await commands.setCloudToken(token);
 				} catch (e) {
@@ -2083,16 +2147,14 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 				);
 			}
 
-			// if user was not logged in, send posthog event and bridge identity
+			// if user was not logged in, send posthog event (syncPostHogIdentity in
+			// the settings effect bridges analyticsId -> clerk_id without aliasing
+			// onto raw email, which previously conflicted with Clerk web identity)
 			if (!settings.user?.id) {
 				posthog.capture("app_login", {
 					email: userData.email,
 				});
-				// Bridge app identity → website identity via email alias
-				// This merges the anonymous app profile with any website profile
-				// that used the same email during checkout
 				if (userData.email) {
-					posthog.alias(userData.email);
 					posthog.people?.set({
 						email: userData.email,
 						app_user_id: userData.id,
@@ -2101,7 +2163,10 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 				}
 			}
 
-			await updateSettings({ user: userData });
+			await updateSettings({ user: userData }, requestStillCurrent);
+			// Persistence can yield while logout invalidates this refresh. Never
+			// re-send its token to native storage after the sign-out deletion.
+			if (!requestStillCurrent()) return;
 
 			// Push the fresh token into the running sidecar so the
 			// `Server.cloud_token` (used by /v1/chat/completions proxy) and

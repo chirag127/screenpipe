@@ -17,11 +17,14 @@ import { useGT } from "gt-react";
 
 const desktopTasks = { load: loadWorkflowTaskSetup, enable: enableWorkflowTask, disable: disableWorkflowTasks };
 
-export function WorkflowTasksPrompt({ active, tasks = desktopTasks, backendReady = true, canEnable = true, onEnableUnavailable }: {
+export function WorkflowTasksPrompt({ active, tasks = desktopTasks, backendReady = true, canEnable = true, onEnableUnavailable, requested = false, onRequestHandled, onSetupChange }: {
   active: boolean;
   backendReady?: boolean;
   canEnable?: boolean;
   onEnableUnavailable?: () => void;
+  requested?: boolean;
+  onRequestHandled?: () => void;
+  onSetupChange?: (enabled: boolean | undefined) => void;
   tasks?: { load: () => Promise<WorkflowTaskSetup>; enable: () => Promise<void>; disable: () => Promise<void> };
 }) {
 
@@ -59,6 +62,14 @@ export function WorkflowTasksPrompt({ active, tasks = desktopTasks, backendReady
       setOpen(true);
     }
   }, [active, settings.user?.id]);
+  useEffect(() => { onSetupChange?.(setup?.enabled); }, [setup, onSetupChange]);
+  // The build/update action uses this same explicit opt-in dialog. Merely
+  // requesting setup must never enable schedules or start an agent.
+  useEffect(() => {
+    if (!active || !requested || !setup || !canEnable) return;
+    if (!setup.enabled) { setStep("tasks"); setOpen(true); }
+    onRequestHandled?.();
+  }, [active, requested, setup, canEnable, onRequestHandled]);
   useEffect(() => { if (open) title.current?.focus(); }, [step, open]);
 
   // Read again on reconnection, returning from Chat, and external task changes.
@@ -136,20 +147,25 @@ export function WorkflowTasksPrompt({ active, tasks = desktopTasks, backendReady
   }
 
   const partial = !!setup && !setup.enabled && !!setup.tasks?.some(task => task.enabled);
+  const status = busy ? ui("Saving…") : error ? (failedTarget !== null ? ui("Couldn’t save changes") : ui("Couldn’t check status")) : !backendReady ? ui("Connecting…") : !setup ? ui("Checking…") : partial ? ui("Some tasks are off") : "";
+  const pending = busy || !backendReady || (!setup && !error);
   return <>
-    {active && <div className={styles.control}>
+    {active && <div className={styles.control} title={error || status || undefined}>
       <label className={styles.label}>
         <span>Automatic updates</span>
+        <span className={styles.switchSlot} data-pending={pending || !!error}>
         <Switch aria-label={ui("Automatic updates")} checked={setup?.enabled ?? false} disabled={busy || !setup || !backendReady}
-          aria-describedby="workflow-schedule-status"
+          aria-describedby="workflow-schedule-status" aria-busy={pending}
           onCheckedChange={enabled => {
             if (!enabled) { void save(false); return; }
             if (!canEnable) { onEnableUnavailable?.(); return; }
             setError(""); setStep("tasks"); setOpen(true);
           }} />
+        {pending && !error && <Loader2 size={13} className={styles.spinner} aria-hidden="true" />}
+        </span>
       </label>
       <span id="workflow-schedule-status" role="status" title={error || undefined} className={styles.status}>
-        {busy ? ui("Saving…") : error ? (failedTarget !== null ? ui("Couldn’t save changes") : ui("Couldn’t check status")) : !backendReady ? ui("Connecting…") : !setup ? ui("Checking…") : partial ? ui("Some tasks are off") : ""}
+        {status}
       </span>
       {error && <button className={styles.retry} type="button" aria-label={ui("Retry automatic updates")} title={ui("Try again")}
         disabled={busy || !backendReady} onClick={() => { if (failedTarget !== null) void save(failedTarget); else setRetry(value => value + 1); }}><RefreshCw size={14} /></button>}
@@ -159,11 +175,7 @@ export function WorkflowTasksPrompt({ active, tasks = desktopTasks, backendReady
       if (!value && step === "sharing") finishSharing(); else setOpen(value);
     }}>
     <DialogContent onInteractOutside={event => event.preventDefault()} onOpenAutoFocus={event => { event.preventDefault(); title.current?.focus(); }} style={{
-      "--foreground": "0 0% 9%", "--background": "0 0% 100%", "--muted-foreground": "80 4% 42%",
-      "--border": "70 10% 85%", "--primary": "0 0% 9%", "--primary-foreground": "0 0% 100%",
-      "--accent": "70 10% 95%", "--accent-foreground": "0 0% 9%",
-      "--destructive": "0 0% 9%", "--destructive-foreground": "0 0% 100%",
-      colorScheme: "light", background: "#fff", color: "#171815", fontFamily: "Inter, -apple-system, BlinkMacSystemFont, sans-serif",
+      background: "hsl(var(--background))", color: "hsl(var(--foreground))", fontFamily: "Inter, -apple-system, BlinkMacSystemFont, sans-serif",
     } as CSSProperties} className="max-w-md [&_button]:normal-case [&_button]:tracking-normal [&_button]:font-[inherit]" overlayClassName="bg-black/30" hideCloseButton={busy}>
       <DialogHeader className="text-left">
         <DialogTitle ref={title} tabIndex={-1} style={{ fontFamily: "inherit", letterSpacing: 0 }} className="text-xl normal-case outline-none">

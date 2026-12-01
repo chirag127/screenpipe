@@ -599,6 +599,24 @@ fn validate_e2e_command_inventory() {
 }
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let hooks = std::fs::read_to_string("windows/hooks.nsh").expect("read Windows hooks");
+        let prefix = "!define SCREENPIPE_USER_MAIN_BINARY \"";
+        let name = hooks
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix)?.strip_suffix('"'))
+            .expect("SCREENPIPE_USER_MAIN_BINARY must be defined in windows/hooks.nsh");
+        assert!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.')),
+            "SCREENPIPE_USER_MAIN_BINARY must be a plain filename"
+        );
+        println!("cargo:rerun-if-changed=windows/hooks.nsh");
+        println!("cargo:rustc-env=SCREENPIPE_USER_MAIN_BINARY={name}");
+    }
+
     // The frontend pre-build finalizes one offline translation snapshot. Embed
     // that exact artifact in native code; no runtime file or network dependency.
     let generated = std::path::Path::new("../lib/i18n/generated.json");
@@ -610,7 +628,9 @@ fn main() {
     let enabled = std::env::var("SCREENPIPE_I18N_MODE")
         .map(|mode| mode != "off")
         .unwrap_or_else(|_| std::env::var("PROFILE").as_deref() == Ok("release"));
-    println!("cargo:rerun-if-changed={}", generated.display());
+    if enabled {
+        println!("cargo:rerun-if-changed={}", generated.display());
+    }
     println!("cargo:rerun-if-changed={}", fallback.display());
     let localization = std::fs::read(if enabled && generated.exists() {
         generated
@@ -674,7 +694,7 @@ fn main() {
         build_native_timeline();
 
         // Stage macOS runtime sidecars into src-tauri/. Release builds bundle
-        // mlx.metallib as a Tauri externalBin on arm64 so Tauri signs it, and
+        // mlx.metallib as a signed resource with a prebuilt runtime link, and
         // copy libonnxruntime.dylib via macOS.files on x86_64 for ort load-dynamic.
         stage_macos_sidecar_libs();
 
@@ -984,7 +1004,7 @@ fn stage_macos_sidecar_libs() {
 }
 
 /// Copy mlx.metallib to a known location so release packaging can bundle it as
-/// a Tauri externalBin on aarch64 macOS builds. MLX compiles Metal shaders into
+/// a signed resource on aarch64 macOS builds. MLX compiles Metal shaders into
 /// this file during mlx-sys build. Without it, parakeet-mlx crashes with
 /// "Failed to load the default metallib".
 #[cfg(target_os = "macos")]
@@ -1007,7 +1027,7 @@ fn stage_mlx_metallib() {
     if needs_download {
         // Download mlx.metallib (pre-compiled MLX Metal shaders) for parakeet-mlx.
         // MLX needs this file next to the binary at runtime. The release
-        // workflow exposes the target-suffixed externalBin copy to Tauri.
+        // prebuild stages the resource and its relative runtime link before signing.
         eprintln!("mlx-metallib: downloading from GitHub releases...");
         let url =
             "https://github.com/screenpipe/screenpipe/releases/download/mlx-metallib-v0.2.0/mlx.metallib";
@@ -1028,7 +1048,7 @@ fn stage_mlx_metallib() {
         eprintln!("mlx-metallib: already present ({} MB)", size / 1_000_000);
     }
 
-    sign_macos_sidecar_if_needed(&metallib);
+    // Shader data is sealed by the enclosing bundle, not a detached xattr signature.
 }
 
 /// Stage libonnxruntime.dylib for x86_64 Intel builds. ort `load-dynamic` resolves

@@ -1,5 +1,173 @@
 # Coding-agent regression evals
 
+`app-log-share-redaction-false-positive` mounts the historical shared-log upload
+caller with synthetic chat and native/network ports. Eight outcomes preserve
+numeric telemetry and chat/log context while checking formatted phones, personal
+data, payment cards, API credentials, non-local IP addresses and home usernames.
+The parent fails flattened bounds and complete card removal, preserving six; the reference
+passes eight. Replacement labels and inline redactors remain valid solutions.
+Run `bun test evals/coding-agent/calibrate-log-share-redaction.test.js` with desktop
+Vitest dependencies available. Twelve controls reject unused fixes, disabled or
+partial redaction, omitted chat and corrupted telemetry; missing source remains
+an infrastructure error. `SCREENPIPE_EVAL_DESKTOP_DEPENDENCIES` can select an
+existing dependency directory for calibration. Fixtures and dependencies appear
+only at grading. The current upload path uses native feedback jobs, so these
+historical outcomes do not establish current native redaction, live upload,
+complete privacy coverage, enforced isolation or model performance.
+
+`app-audio-drop-control-dispatch` executes the actual AudioStream destructor
+with synthetic streams and no capture hardware. Three Drop outcomes distinguish
+the broken parent from the reference while two checks preserve live-stream and
+explicit-stop behavior. Run `bun test evals/coding-agent/calibrate-audio-drop.test.js`
+for seven calibration controls, including equivalent ordering, disconnected
+correct code, missing dispatch and missing disconnect state. The historical
+workspace uses its pinned Rust toolchain and locked native dependencies; ONNX
+Runtime must be available through the normal dependency setup. Setup failures
+are infrastructure errors, not intended baseline failures. Fixtures appear only
+at grading. Native worker completion, deferred device teardown timing, capture
+admission, durable recording, execution isolation and model trials are outside
+this case.
+
+`app-telemetry-full-ax-wire` compiles the complete telemetry records module and
+runs its public batch encoder and decoder with synthetic input. Twelve outcomes
+cover retained accessibility trees, empty nodes, nested and unknown properties,
+Unicode and long values, while preserving legacy frames, identity, mixed audio,
+record order and tolerant malformed-line handling. The parent loses four tree
+outcomes and preserves eight; the historical fix and current source pass twelve.
+Run `bun test evals/coding-agent/calibrate-telemetry-ax.test.js` for fifteen
+calibration controls, including equivalent representations, disconnected fixes,
+truncation, lost nodes, lost audio, malformed-line counts and setup errors.
+Hidden fixtures appear only at grading and need no future build-cache links.
+This narrow wire case does not execute native capture, database hydration,
+PII removal, upload consent, persistent gateway storage or actual model trials.
+
+`app-recording-status-authority` mounts the actual recording popover with
+synthetic device, settings and callback inputs. Fourteen outcomes distinguish
+empty or stale status from capture authority, preserve global/device actions,
+and require status retry without capture mutation. The parent fails four and
+preserves ten; the historical fix and current component pass fourteen.
+Run `bun test evals/coding-agent/calibrate-recording-status-authority.test.js`
+for equivalent, unused-fix, retry, routing, rollback and setup-error controls.
+Fixtures and dependency links appear only at grading. This does not execute
+Home wiring, native recording, enforced isolation or model trials.
+
+`ai-gateway-vertex-stream-fallback` executes the public streaming provider with
+synthetic authentication and transport. Twelve outcomes cover reasoning-only
+finish, terminal marker, EOF, split Unicode, CRLF and empty deltas, while
+preserving ordinary answers, reasoning events, tools, usage and refusals.
+Run `bun test evals/coding-agent/calibrate-vertex-stream-fallback.test.js` for ten
+controls, including equivalent guards, disconnected correct code, duplicate
+fallback, overwritten answers, lost reasoning and missing-source setup errors.
+Hidden fixtures appear only at grading; no dependency links are needed.
+This does not test live models, multiple-choice streams, full HTTP gateway
+admission, billing, desktop rendering, execution isolation or model trials.
+
+`app-browser-native-consent-navigation` mounts the actual browser sidebar,
+event hook and ownership helpers with synthetic native and persistence ports.
+Twelve outcomes cover native and compatible event formats, default/user tabs,
+explicit allow/decline, pending-state effects and stale/foreign refusals.
+The parent fails four native-event outcomes and preserves eight; the historical
+fix and current component pass twelve. Run
+`bun test evals/coding-agent/calibrate-browser-consent.test.js` for calibration.
+Hidden fixtures and dependency links appear only at grading. This does not test
+native cookie extraction, webview geometry, execution isolation or model trials.
+The associated shared-runner fix classifies failed Vitest source transforms as
+setup errors only with a non-failure test summary and compiler diagnostics;
+executed assertion failures retain their behavioral classification.
+
+`app-historical-analytics-false-persistence` mounts the historical settings hook
+with synthetic native storage. Fourteen outcomes cover explicit false, zero and
+empty strings, accepted updates across remount, missing/null defaults, ordinary
+values, empty collections and a custom data directory. The exact parent loses
+ten outcomes and preserves four; the complete historical fix passes fourteen.
+Run `bun test evals/coding-agent/calibrate-settings-falsy.test.js` for controls.
+Fixtures and third-party dependency links appear only at grading. The legacy
+scalar fields/default rules are historical, not current-schema requirements.
+Current provider opt-out, opt-in and managed-policy boundaries were checked
+separately. This does not prove native disk durability, real process restart,
+execution isolation or model improvement.
+
+`app-meeting-speaker-source` executes the actual transcript renderer and full
+meeting Markdown builder with synthetic chunks. Twelve outcomes distinguish
+per-stream generic labels while preserving explicit names, grouping, the gap
+boundary, sorting, whitespace, empty speech, notes and stored identities.
+The parent fails five outcomes and preserves seven; the historical fix and
+current source pass twelve. Run
+`bun test evals/coding-agent/calibrate-meeting-speaker-source.test.js` for twelve
+controls, including equivalent code, unused correct code, no-op package scripts,
+wrong source labels, lost grouping and missing-source classification.
+The fixture appears only at grading and needs no dependency links. This does
+not test the live announcement, panel UI, native clipboard, diarization,
+execution isolation or model performance.
+
+`app-acp-declined-warmup` mounts the actual automatic ACP warmup hook with
+synthetic native command replies. Fifteen outcomes cover cancelled, failed and
+pending starts across new chats/remounts, successful handshakes, independent
+presets/agents, feature/provider/start guards, request inputs and late cleanup.
+The parent fails four intended outcomes and preserves eleven; the historical
+fix and current hook pass all fifteen. Run
+`bun test evals/coding-agent/calibrate-acp-warmup.test.js` for twelve controls,
+including an equivalent Map implementation, unused correct code, no-op package
+scripts, blanket suppression, lost guards and missing-source setup errors.
+Fixtures and dependency links appear only at grading. This does not execute
+native sign-in UI, manual retry/send paths, cross-webview persistence, enforced
+agent isolation or model trials.
+
+`ai-gateway-outbound-chat-compatibility` executes the actual provider through its
+completion and streaming methods with synthetic SDK and telemetry ports. Nine
+outcomes cover response-only field removal, orphan and valid tool history,
+rejected-temperature recovery, unchanged errors and preserved text/images.
+Run `bun test evals/coding-agent/calibrate-outbound-chat.test.js` for calibration.
+Hidden fixtures appear only at grading and require no dependency links. This
+historical case does not test live SDK transport, gateway admission, other
+providers, billing, production activation, execution isolation or model trials.
+
+`ai-gateway-vertex-string-tool-calls` executes the complete Vertex MaaS provider
+through its JSON and streaming completion methods with synthetic authentication
+and HTTP replies. Twelve outcomes preserve tool calls and matching results across
+string, null and array content, ordinary text/images, orphan filtering, request
+options and caller input. The parent fails eight content-shape outcomes and
+preserves four; the reference and current provider pass all twelve. Run
+`bun test evals/coding-agent/calibrate-vertex-tool-content.test.js` for nine
+controls, including equivalent code, unused correct code, lost results/images,
+input mutation and missing-source classification. The hidden fixture appears
+only at grading and uses no dependency links. This does not execute a live model,
+HTTP gateway admission, billing, agent isolation or model trials.
+
+`ai-gateway-null-model-accounting` executes the complete accounting module's
+existing exports without provider or database calls. Thirteen outcomes cover
+absent model names and preserved unknown-string, measured/estimated token,
+versioned-name, priced-model and free-model behavior. The parent fails six
+missing-model outcomes and preserves seven; the historical fix and current
+source pass thirteen. Run
+`bun test evals/coding-agent/calibrate-null-model-accounting.test.js` for eleven
+controls, including equivalent guards, unused correct code, blanket fallback,
+lost free classification and missing-source setup errors. The fixture appears
+only at grading and needs no dependency links. This does not execute HTTP
+admission, real billing or settlement, and does not establish agent isolation
+or model performance.
+
+`app-zero-channel-downmix` compiles the actual complete converter module with
+synthetic buffers. Ten outcomes cover zero-channel passthrough and preserved
+mono, signed multichannel, silence, empty, high-channel and partial-frame behavior.
+The parent fails the two zero-channel outcomes and preserves eight; the historical
+converter fix and current source pass ten. Run
+`bun test evals/coding-agent/calibrate-zero-channel-downmix.test.js` for calibration.
+The dependency-free Cargo fixture is materialized only at grading, with no build
+cache links. This does not run the full audio crate, capture callbacks, device
+configuration gates, Windows COM or real recordings, and establishes neither
+execution isolation nor model improvement.
+
+The unmarked HTML file-preview case executes ViewerFileContent with the actual
+Markdown, code-renderer, iframe and sandbox helper sources. It checks full and
+snippet previews, parsed content/CSP metadata, source toggling, path transitions,
+Unicode names/content and preserved text/Markdown. Fourteen calibration controls
+include unused-correct code, empty/comment-only output, unsafe origin, fake CSP,
+lost toggling/Markdown, equivalent implementations and missing-source setup errors.
+Dependencies and hidden fixtures are installed only when grading begins. Synthetic
+native/media/translation ports and JSDOM do not prove browser network/IPC enforcement,
+Brain-view integration, execution isolation or model improvement.
+
 This is an agent eval suite, not a unit-test suite. Every case contains:
 
 - a sanitized task derived from an escaped product failure;
@@ -9,9 +177,111 @@ This is an agent eval suite, not a unit-test suite. Every case contains:
 - saved prompt, transcript, candidate patch, grader output, runtime fingerprint, and result;
 - repeated-trial reporting with success rate, `pass@k`, and `pass^k`.
 
-The current app corpus contains 80 git-mined regressions. See
+`app-search-focus-lifecycle` runs the actual search page, focus hook and DOM
+listener hook with synthetic native events and a small search-view shell. Ten
+outcomes cover hidden prewarm, hide/show cycles, focus recovery, query resets,
+navigation, close and unmount. The parent fails three hidden-focus outcomes and
+preserves seven; the historical page fix and current source pass ten. Run
+`bun test evals/coding-agent/calibrate-search-focus.test.js` for twelve controls,
+including a mounted-but-inactive equivalent, unused correct code, blanket
+inactivity, ignored hide events and lost query/focus/handoff behavior. Missing
+source is a setup failure. Fixtures and runtime links appear only at grading.
+This does not execute the full search modal, native window events, macOS focus,
+real IPC, execution isolation or model trials. Current cache prewarm is checked
+separately and is allowed while the view is hidden.
+
+`app-mixed-note-paste` mounts the actual React and TipTap meeting-note editor
+with synthetic image conversion and inert menus/localization. Five outcomes cover
+mixed text/image paste, ordinary text, image-only files and HTML, and a delayed
+image after a keyed meeting switch. The parent loses mixed-paste text; four nearby
+outcomes pass. The historical fix and current source pass all five. Run
+`bun test evals/coding-agent/calibrate-note-paste.test.js` for calibration,
+including unused correct code, equivalent paragraph construction, lost text or
+images, blanket paste refusal and missing-source classification. Fixtures and
+dependency links appear only when grading begins. This does not execute native
+clipboard delivery, image encoding, disk autosave, agent isolation or model trials.
+
+`app-compressed-pending-sqlx-upgrades` runs real temporary SQLite and compressed
+stores through normal database startup. Six outcomes cover pending feature
+migrations, rollback and retry, retained recordings and starred sessions, resident
+revision/privacy hooks, and ordinary SQLite behavior. The historical parent fails
+four upgrade outcomes and preserves two; the reference and current source pass
+six. Run `bun test evals/coding-agent/calibrate-compressed-sqlx-upgrade.test.js`
+for eight controls, including equivalent source, unused correct code, skipped
+migrations, lost sessions, omitted privacy hooks and missing-source classification.
+Fixtures appear only at grading; cold historical arms use the unchanged
+180-second limit without build-cache links. This does not verify production-size
+histories, process-kill recovery, managed migration authority, live recording,
+deployed storage, execution isolation or model performance.
+
+`app-cloud-auth-host-boundary` installs the actual fetch interceptor with
+synthetic HTTP, session and UI ports. Eleven outcomes cover local and unrelated
+401 responses, misleading hosts, genuine website expiry, successful requests,
+signed-out calls and network-error propagation. Request and response identities
+are preserved. The parent fails six outcomes and preserves five; the historical
+fix and current source pass all eleven. Run
+`bun test evals/coding-agent/calibrate-auth-host.test.js` for calibration.
+The hidden fixture appears only at grading and uses no dependency links.
+This does not establish native recording continuity, real authentication,
+account-switch race safety, browser integration, isolation or model performance.
+
+The current app corpus contains 147 git-mined regressions. See
 [DESIGN.md](./DESIGN.md) for the Anthropic guidance, source contract, and
 history-mining workflow. The companion website manifest uses this same harness.
+
+`ai-gateway-auth-log-privacy` runs the actual authentication entry points with
+synthetic Clerk and account-service replies. Eight checks reject credentials,
+account identifiers, emails and upstream error details in console output;
+four nearby outcomes preserve verified and legacy access and anonymous fallback.
+The broken parent fails eight checks and preserves four. The auth-only historical
+fix and current source pass all twelve. Run
+`bun test evals/coding-agent/calibrate-auth-log-privacy.test.js` for eleven
+controls, including equivalent diagnostics, silence, unused correct source,
+raw-value logging, blanket access/denial and missing-source classification.
+Fixtures are installed only when grading begins. This does not test real JWT
+cryptography, the HTTP router, external log sinks, native model policy, execution
+isolation or model capability. Public-identifier authentication from the historical
+source is superseded and is not required by this case.
+
+
+`app-permission-recovery-audio-policy` renders permission recovery, onboarding
+and the status banner with synthetic settings and native command ports. Fourteen
+outcomes cover audio-off policy, loading, policy changes during delayed completion,
+unmount and ordinary audio-on requests. The parent fails eight outcomes and
+preserves six; the historical fix and current source pass fourteen. Run
+`bun test evals/coding-agent/calibrate-audio-policy.test.js` for ten controls,
+including an equivalent policy implementation, unused correct interfaces and
+blanket microphone requirements or suppression. Explicit DOM cleanup keeps tests
+independent. Fixtures and dependency links appear only at grading. Native pause
+and recording behavior, OS permission enforcement, execution isolation and model
+improvement are outside this evidence. Recognized Vitest collection failures stay
+infrastructure errors when neighboring suites pass or skip. Executed test failures
+and assertion headers retain their behavior classification. The shared runner's
+`bun test evals/coding-agent/run.test.ts` controls cover both verification arms
+and exclusion from scored trials. Unknown diagnostics still need log inspection;
+a nonzero process exit alone does not establish a behavior regression.
+
+`app-model-catalog-session-freshness` runs the actual model-catalog hook with
+synthetic settings and HTTP ports. Ten outcomes cover hydration, token changes,
+late responses and bodies, loading ownership, failure recovery and preserved
+anonymous access and metadata. The parent fails five outcomes and preserves five;
+the reference and current hook pass ten. Run
+`bun test evals/coding-agent/calibrate-model-catalog.test.js` for eleven controls,
+including equivalent guards, unused correct code, stale state, empty catalogs,
+lost metadata and missing-source classification. The current check also runs the
+actual gateway URL adapter with synthetic native ports. Fixtures and dependency
+links appear only at grading. This does not establish native credential security,
+live entitlement delivery, execution isolation or model improvement.
+
+`app-shared-running-pipes-lifecycle` mounts the actual React hook and Zustand
+store with synthetic HTTP/event ports and timers. Ten outcomes cover overlapping
+consumers, final unmount, remount, delayed fetch and event-bus completion, pipe
+events, filtering and poll recovery. The parent fails six lifecycle outcomes and
+preserves four; the reference and current source pass ten. Run
+`bun test evals/coding-agent/calibrate-running-pipes.test.js` for calibration.
+The fixture and runtime links appear only at grading. This does not establish
+native event delivery, real-server behavior, memory usage, execution isolation or
+model improvement.
 
 `app-capture-cadence-durable-before-restart` drives the actual recording-settings
 change/apply callbacks, local write queue and apply bar with synthetic hook state,
@@ -420,7 +690,7 @@ local API credentials are synthetic. Only the two production source changes
 are applied by the oracle; builds are created inside each grading workspace.
 
 Run `bun test evals/coding-agent/calibrate-mcp-team-reload.test.js` with the MCP
-package dependencies installed. Eight controls retain the parent/reference
+package dependencies installed. Ten controls retain the parent/reference
 contrast, reject an unused-helper fix, cached settings, stale gateway pairing
 and blanket denial, accept equivalent naming, and distinguish a missing-source
 build failure. These are deterministic corpus/grader tests, not model trials.
@@ -1207,6 +1477,47 @@ output, one-role-only repair, dropped safe HTML, styles, broken fragments and
 missing-source setup failure. These are corpus/grader checks, not agent trials,
 a full browser exploit defense or proof of execution isolation.
 
+### Remote Markdown images
+
+`app-markdown-remote-images` renders the actual chat MarkdownBlock (both roles),
+the shared MemoizedReactMarkdown and the meeting note editor (`NoteEditor` and
+`createMeetingNoteEditorExtensions`), with synthetic native media and HTTP
+ports. Seventy-two outcomes check that remote, protocol-relative, relative,
+reference-style, raw `<img>` and `<picture><source srcset>` images, and remote
+or network-share media, create no element that loads them and never reach the
+media reader, while their alt text, link or code stays visible; an image with no
+alt text shows its address. Network-share media includes a home-relative path
+that resolves to a share and local-looking strings from which the reader would
+take a share path; images whose source is removed for safety keep their alt
+text, and a local image the reader cannot open keeps its alt text and path. In a
+meeting note, remote images an AI summary wrote or a later update brings (also
+in place of an embedded image) do not load, keep their alt text and stay in the
+note's Markdown, also when the note is copied through the editor's clipboard
+handling and pasted into a note, while embedded data: images still show and keep
+their alt text and size when pasted. A web image pasted into a note that cannot
+be downloaded stays in the note's Markdown as its address. Local absolute,
+file-URL, Windows (also with doubled, Markdown-escaped backslashes) and
+home-relative files still render through the native reader. The parent fails
+sixty-four outcomes and preserves eight; the first, markdown-only fix fails
+twenty-three; the second and third fail the note copy, later-update and seven
+visible-fallback outcomes; the fourth fails the seven visible-fallback outcomes;
+the fix and current source pass all.
+
+Run `bun test evals/coding-agent/calibrate-markdown-remote-images.test.js`.
+Controls include parent/reference/current, the first four fixes, an equivalent
+plain-text address, a restored remote `<img>` fallback, an alt-text-only
+fallback, an unreadable local image that shows nothing, re-allowed
+picture/source, an extension-only media check, a media check that allows a
+second leading separator, accepts Windows network paths or reads a doubled
+backslash after a drive as a share, network shares treated as local, blanket
+image removal, a note editor that renders any source, deletes remote images from
+the note, drops pasted images it could not download, takes over pastes of
+embedded images or reuses an image view for a different source, unused correct
+source and missing-source setup failure. Webview CSP, Mermaid diagrams (jsdom
+cannot lay them out; unit tests and browser checks cover the no-network frame),
+pasting from other apps, loading a blocked note image on request, native file
+policy and execution isolation are outside this evidence.
+
 `ai-gateway-trusted-runner-admission` runs the actual HTTP entrypoint, authentication,
 Free-plan gates, chat handler and provider adapter with synthetic external ports.
 Fourteen outcomes cover successful machine and paid-human replies, forged or
@@ -1322,3 +1633,528 @@ against an in-memory SQLite ledger; assertions inspect the resulting row. This i
 not native Workers termination, live D1 durability, retry or concurrent billing
 coverage. Hidden fixtures and dependency links appear only at grading time;
 execution isolation and model performance remain unproven.
+
+## Recording resume controls
+
+`app-recording-global-device-resume` renders the actual `RecordingStatus`
+component with real Radix popover and tooltip controls in jsdom. Synthetic API
+and callback ports observe global session resume separately from per-device
+resume. Eight outcomes cover both resume modes, global pause, mixed device
+states, legacy monitors without IDs, missing callbacks and request-failure
+rollback. The parent fails three resume outcomes and preserves five; applying
+only the historical component fix passes all eight.
+
+Run `bun test evals/coding-agent/calibrate-recording-resume.test.js` with the
+frontend dependencies installed. Eleven controls include the current component,
+an equivalent private-name change, unused correct code, reversed mode routing,
+broken pause, lost rollback and missing-source classification. A separate
+current-only check preserves disabled-capture settings recovery; that newer
+prop is not required by the historical task. The grading config uses a plain
+translation port, so translation delivery is outside this evidence.
+
+This case covers frontend decisions and synthetic effect boundaries. It does
+not establish Home callback wiring, native recording resumption, operating-system
+capture, agent isolation or model improvement. The hidden fixture and dependency
+link are installed only after the trajectory ends. No evaluated agent runs in
+calibration or baseline/reference verification.
+
+## OpenAI streaming tool policy regression
+
+`app-openai-stream-tool-choice` executes the historical OpenAI provider with a synthetic SDK transport. The broken parent loses explicit tool choices on four streams and the unsupported-usage retry; seven neighboring outcomes still pass. The provider-only historical repair and current source pass all twelve checks.
+
+The grader checks caller-selected policy, tool schemas, model/messages, input preservation, retry behavior, native tool fragments, content, usage and stream termination. Fourteen calibration controls include equivalent code, an unused repair, forced policies, lost schemas/fragments, premature completion before content/finish/usage and a missing-source setup error. The grader requires the completion terminator to follow all response data, so content after it cannot satisfy preserved-output checks.
+
+```sh
+bun test evals/coding-agent/calibrate-openai-tool-choice.test.js
+```
+
+This covers the provider boundary with synthetic transport. It does not establish model adherence, actual tool execution, gateway authentication, native Pi policy, agent isolation or model gains. The existing GLM case covers response conversion and remains separate.
+
+## Repeated chat prompts
+
+`app-chat-repeat-prompt-identity` runs the actual sidebar selector with synthetic
+in-memory records. Independent sends and legacy records stay separate; true
+message copies still collapse. Twelve outcomes also preserve wrappers, branches,
+pipe runs, the existing creation window, visible survivors and input records.
+
+Run `bun test evals/coding-agent/calibrate-chat-repeat-identity.test.js` with
+frontend dependencies installed. Controls include an equivalent identity encoding,
+unused correct code, disabled deduplication, identity-field omissions, a hidden
+survivor and missing-source classification. Fixtures and dependency links appear
+only at grading. This does not execute disk history/search, metadata transport,
+a mounted sidebar, native delivery, agent isolation or model trials.
+
+## OCR derived-copy retry
+
+`app-ocr-derived-copy-retry` runs the real native redaction worker against a
+temporary SQLite database and local regex redactors. Five outcomes cover map
+and spanless OCR scrubbing, geometry and clean-text preservation, optional-column
+opt-outs, and a rejected OCR write followed by a worker restart and successful
+retry. The fixture is installed only when grading starts. No dependency or build
+cache links are declared. The hidden grader accepts replacement labels and JSON
+formatting that preserve the required behavior.
+
+The case supplies a synthetic schema with the relevant completion columns. It
+does not verify migrations, process death or database reopening, capture
+continuity, old-row backfill, whitespace-split entities, live model providers,
+agent isolation or model capability. Run the shared runner with
+`--case app-ocr-derived-copy-retry --verify`; compilation and extraction failures
+must remain infrastructure errors, not evidence of the historical defect.
+
+### Enterprise local policy waits
+
+`app-enterprise-local-policy-waits` runs the actual enterprise authentication hook with synthetic HTTP, settings and native-command boundaries. Fourteen outcomes cover six stalled local operations, late install metadata, rejected/expired credentials, credential choice, account-only access, recording pause, native denial and healthy policy persistence. The task allows ten seconds for one stalled operation; it does not require a particular timer helper or warning message.
+
+Run `bun test evals/coding-agent/calibrate-enterprise-policy-waits.test.js` to check the broken parent, historical reference, current hook, equivalent helper names, disconnected correct source, omitted persistence, excessive wait, native/pause bypasses and missing-source infrastructure failure. These checks do not establish native recording enforcement, real disk durability, host isolation or model performance.
+
+`app-learning-save-readback` runs the actual opted-in learning extension with
+synthetic service replies and temporary local state. Five outcomes reject a
+mismatched saved identity, origin or content despite matching response hashes.
+Seven nearby outcomes cover hash failures, uncertain writes, restart protection,
+successful creation, whitespace normalization and owned updates. The parent fails
+five and preserves seven; the reference and current source pass all twelve.
+Run `bun test evals/coding-agent/calibrate-learning-save-readback.test.js` for ten
+controls, including equivalent helper naming, unused correct code, blanket save
+refusal, lost reports, ignored hashes, lost pending state and missing source.
+Fixtures appear only at grading. This checks the extension and its local receipts;
+real skill-store durability, native authorization, context privacy filtering,
+execution isolation and model performance remain outside this evidence.
+
+## Active recording storage volume
+
+`app-active-recording-storage-volume` runs the actual React storage hook with
+synthetic native and settings ports. Ten outcomes compare low and healthy active
+volumes against conflicting saved paths, then cover refresh, native reserve
+boundaries, probe failures, disabled checks and late results. The parent fails
+four volume outcomes and preserves six; the historical fix and current hook
+pass all ten. Run `bun test evals/coding-agent/calibrate-active-storage-volume.test.js`
+for twelve controls, including unused correct code, a wrong-volume bypass,
+blanket warning suppression, an equivalent boundary and missing-source errors.
+Fixtures and runtime links appear only when grading begins. This does not test
+real disk space, IPC delivery, native recording or migration policy, execution
+isolation or model performance.
+
+
+`ai-gateway-wif-token-retry` exercises the public Vertex token method with real
+ephemeral RSA signing and synthetic transport. Each exchange recovers from
+transient HTTP and network failures, bounds retries, and refuses permanent
+errors. Signed claims, exchange credentials, valid-token caching and legacy
+authentication remain intact. The parent fails eight outcomes and preserves six;
+the historical fix and current source pass fourteen. Run
+`bun test evals/coding-agent/calibrate-wif-token-retry.test.js` for fourteen
+controls, including equivalent backoff, an unused repair, disconnected exchanges,
+wrong credentials and lost caching. Fixtures appear only at grading and require
+no dependency links. Missing provider source is a setup failure. This does not
+establish real provider availability, gateway HTTP admission, concurrent or
+cross-account cache isolation, execution isolation or model performance.
+
+`app-pipe-run-terminal-preservation` mounts the actual recorder through a synthetic
+event bus and uses its real NDJSON parser. Eight outcomes cover intermediate turns,
+complete terminal transcripts, ordinary completion, disabled history, foreign events,
+foreground ownership and duplicate terminals. The parent fails two outcomes and
+preserves six; the historical recorder fix and current source pass eight. Run
+`bun test evals/coding-agent/calibrate-pipe-run-terminal.test.js` for calibration.
+Storage and settings are synthetic; this does not establish native delivery, disk
+durability, crash recovery, continued-chat behavior, agent isolation or model quality.
+The hidden fixture is installed only when grading begins.
+
+
+`app-transcription-nova-language` runs the actual batch transcription handler and
+A/B service with synthetic audio and intercepted provider transport. Twelve
+outcomes cover automatic, single, multiple, normalized and legacy language
+selection, query precedence, audio preservation and successful/error payloads.
+The parent fails nine language outcomes and preserves three; the service-only
+historical fix and current source pass all twelve. Run
+`bun test evals/coding-agent/calibrate-transcription-language.test.js` for eleven
+controls, including an equivalent implementation, unused correct code, wrong
+language shortcuts, lost audio and missing-source/syntax infrastructure errors.
+Fixtures appear only at grading and need no dependency links. This does not
+establish speech recognition quality, native settings persistence, real provider
+delivery, alternate-provider behavior, execution isolation or model improvement.
+
+## Manual sync HTTP failures
+
+`app-manual-sync-http-failure` mounts AccountSection with synthetic local HTTP,
+settings and native ports. Sixteen outcomes cover pull/push refusal, server-error
+feedback, non-JSON status fallback, retry, successful sequencing, network errors
+and disabled choices. The parent fails nine outcomes and preserves seven; the
+historical reference and current component pass sixteen. Run
+`bun test evals/coding-agent/calibrate-manual-sync.test.js` for correct, broken,
+bypass, equivalent, preserved-behavior and setup-error controls. Hidden fixtures
+and dependency links appear only after the trajectory. This does not establish
+native persistence, encryption, real account access, provider delivery, execution
+isolation or model improvement.
+
+The `app-native-calendar-unavailable-poll` case executes the actual frontend
+calendar module with synthetic HTTP and native-command ports. Nine outcomes
+cover repeated unavailable polls, explicit disconnected responses, stale or
+unknown status recovery, connected empty calendars, authorized HTTP failures,
+and preserved Google/ICS providers. The parent fails two intended outcomes and
+preserves seven; reference and current source pass nine.
+Run `bun test evals/coding-agent/calibrate-calendar-unavailable.test.js` for eleven
+controls, including equivalent implementations, unused repairs, blanket native
+suppression and missing-module setup errors. Only the frontend calendar module
+is applied from the historical fix. Native endpoint mappings, OS permissions,
+OAuth refresh, publisher backoff, enforced agent isolation and model performance
+remain outside this evidence. Fixtures and dependencies are installed at grading.
+
+
+`app-meeting-stop-save-refusal` mounts the real historical NoteView with synthetic
+editor-input, HTTP and native ports. Five outcomes preserve draft-save ordering,
+overlapping edits, ordinary autosave and unchanged notes, while ensuring an
+explicit Stop still runs once after a failed save, with a warning and no false
+Saved indication. The parent fails that Stop outcome and preserves four; the
+historical reference passes five. Separate current-component checks preserve
+these outcomes with current display and inactive-service adapters.
+Run `bun test evals/coding-agent/calibrate-meeting-stop.test.js` with desktop test
+dependencies available for eleven historical grader controls, including inline warnings, empty feedback, changed
+warning copy, unused correct source, early/duplicate Stop, silent refusal, false
+Saved status and missing-source classification. Hidden fixtures and dependency
+links appear only when grading begins. This does not test editor internals,
+native stop/deferral release, database durability, global recording pause, full
+current dependency parity, execution isolation or model improvement.
+
+## Memory tags around malformed rows
+
+`app-memory-tag-filter-malformed-json` executes actual database list/count methods
+against disposable SQLite databases. Six outcomes cover malformed stored tags,
+exact multi-tag matching, missing tags, full-text search, unfiltered reads, source
+and importance filters, ordering, pagination and preservation of stored values.
+The parent fails four outcomes and preserves two; the historical source-only fix
+passes six. Run `bun test evals/coding-agent/calibrate-memory-tag-filter.test.js`
+for correct, broken, equivalent, disconnected, partial-repair, ignored-filter,
+blanket-filter and missing-source controls. Hidden fixtures appear only at grading.
+No build-cache links are declared. This does not establish sync ingestion, HTTP
+routing, hybrid storage, concurrent writes, execution isolation or model quality.
+
+## Redaction across missing schema targets
+
+`app-redact-missing-schema-target` runs the actual native Worker with local regex
+redaction and synthetic temporary SQLite data. Six outcomes cover missing tables
+and columns, later-row progress, ordinary redaction, clean-text preservation,
+pause/resume, transient-write retry and corruption-error backoff with shutdown.
+The parent fails the two missing-schema outcomes and preserves four; the
+historical reference and current source pass all six. The task discloses the
+small-workload timing bounds and does not require an exact implementation.
+
+Run the shared runner with `--case app-redact-missing-schema-target --verify`.
+The hidden fixture appears only at grading; no dependency or target-cache links
+are declared. Calibration rejects unused correct code, blanket skipping, treating
+all errors as missing schema and lost pause behavior, while accepting an
+equivalent missing-object predicate. Compilation/setup failures are infrastructure
+errors. The malformed-database error is supplied by a synthetic SQLite trigger,
+not an actually corrupt database. This does not establish migration safety,
+capture continuity, real corruption recovery, host isolation or model capability.
+
+## Distinct audio segments in search
+
+`app-audio-distinct-segment-search` executes the actual database search methods
+against disposable SQLite data. Six outcomes cover same-chunk/offset/time
+segments, identical words with distinct boundaries, tag joins, deterministic
+bidirectional pagination, ordinary filters and read-only preservation. The
+broken parent fails three outcomes and preserves three; the historical source-only
+fix passes six. Run `bun test evals/coding-agent/calibrate-audio-segments.test.js`
+for broken, correct, equivalent, unused-fix, grouping/order/filter
+mutations and missing-source controls. Hidden fixtures appear only at grading;
+no build-cache links are declared. This does not prove recording continuity,
+HTTP or hybrid-storage integration, concurrent writes, host isolation or model
+performance.
+
+`app-replay-unavailable-images` renders the actual replay strip with synthetic
+image load/error events and frame/transcript, native and navigation ports. Six
+outcomes cover active and thumbnail failures, all-unavailable fallback, accurate
+frame counts, range reset, successful loads and retained caption/navigation. The
+parent fails four recovery outcomes and preserves two; the source-only reference
+and current source pass six. Run
+`bun test evals/coding-agent/calibrate-replay-images.test.js` for calibration.
+Fixtures and dependency links appear only at grading. This does not execute
+native image decoding, audio playback, real network delivery, browser layout,
+enforced agent isolation or model trials.
+
+## Saved chat user recency
+
+`app-chat-saved-user-recency` calls the actual saved-chat listing and load APIs
+with synthetic filesystem/native ports. Nine outcomes cover stale, unordered,
+malformed and missing timestamps plus newer persisted values, assistant-only
+activity and retained conversation metadata/content. The parent fails three
+outcomes and preserves six; the source-only reference and current source pass
+nine. Run `bun test evals/coding-agent/calibrate-recency.test.js` for calibration.
+Hidden fixtures and dependency links appear only when grading starts. This does
+not execute native persistence, foreground/background save callbacks, full
+sidebar rendering, enforced agent isolation or model trials.
+
+## Timeline keyboard filter freshness
+
+`app-timeline-keyboard-filter-freshness` mounts the actual keyboard hook with
+synthetic navigation/native/translation ports. Three parent failures cover stale
+left/right filters and a replaced state receiver; nine nearby outcomes pass.
+The source-only historical fix and current hook pass all twelve. Text input,
+search review, playback seeking, no-successor behavior and unmount cleanup remain
+required. Run `bun test evals/coding-agent/calibrate-keyboard.test.js`. Hidden
+fixtures and runtime links appear only at grading. This does not verify the
+separate live-capture prepend index repair, full timeline rendering, native
+event delivery, recording persistence, enforced isolation or model performance.
+
+The MCP credential-reload and live-database-boundary graders invoke Vitest directly,
+so changing the candidate package’s `test` script cannot skip hidden assertions.
+Their calibration suites reject broken source with a no-op test script and still
+accept correct source with the same script. This closes that command-dispatch
+bypass; it does not establish an execution sandbox or tamper-proof dependencies.
+
+## Media file URL paths
+
+`app-media-file-url-path` mounts the actual media player and media wrapper with
+synthetic native commands, translation and class-name ports. Nine outcomes cover
+Unix URL slash variants, outer quotes and whitespace, encoded spaces, Windows and
+ordinary paths, malformed escapes, empty input, and audio/video presentation.
+The parent loses four paths and preserves five outcomes; the historical fix and
+current source pass nine. Run `bun test evals/coding-agent/calibrate-media-file-url.test.js`
+for broken/correct/equivalent, unused-source, disconnected-caller, refusal,
+preserved-behavior and missing-source controls. Fixtures and runtime links appear
+only at grading. Native file access/decoding, playback, Markdown filtering,
+cache policy, enforced execution isolation and model performance are unverified.
+
+## Sign-out during account refresh
+
+`app-auth-logout-pending-load` mounts the actual SettingsProvider with synthetic
+HTTP, native event/storage/token, analytics and translation ports. Six outcomes
+cover local and peer-window sign-out, fresh sign-in, explicit verification,
+post-sign-out sign-in and unrelated preference updates. The parent restores a
+signed-out session in two cases while preserving four; the historical fix and
+current provider pass six. Run `bun test evals/coding-agent/calibrate-auth-logout.test.js`
+for correct, broken, equivalent, unused-source, refusal and preserved controls.
+This differs from `app-auth-verification-schedule`, which mocks the provider and
+checks AuthGuard scheduling. Actual multi-window delivery, native credential
+durability, provider revocation, enforced isolation and model gains are unverified.
+
+## Imported agent settings
+
+`app-imported-agent-settings` invokes the real transcript importer and parser
+with synthetic filesystem, persistence and event ports. Eight outcomes cover
+portable Codex/Claude configuration, settings-only refreshes, excluded local
+authority metadata, user-owned chat state, absent configuration, unchanged
+records and unreadable input. The parent fails four settings outcomes and
+preserves four; the historical fix and current source pass eight. Run
+`bun test evals/coding-agent/calibrate-imported-agent-settings.test.js` for
+correct, broken, disconnected, equivalent and preserved-behavior controls.
+This does not verify actual transcript discovery, durable native writes,
+composer selection, enterprise policy, provider execution, isolation or model gains.
+
+## Codex embedded image imports
+
+`app-codex-embedded-image-import` executes the actual importer and parser with
+synthetic filesystem, persistence and event ports. Eleven outcomes cover ordered
+embedded images, image-only messages, missing/changed image refreshes, transport
+markup, unchanged records, rejected sources and preserved conversation state.
+The parent fails five attachment outcomes and preserves six; the historical fix
+and current source pass eleven. Run
+`bun test evals/coding-agent/calibrate-codex-images.test.js` for calibration.
+Fixtures and dependency links appear only at grading. This does not establish
+image decoding/rendering, path-only attachment handling, real discovery, native
+durability, enforced isolation or model performance.
+
+### HTTP MCP search evidence
+
+`app-mcp-search-source-evidence` exercises the actual HTTP MCP server and SDK client against a synthetic loopback backend. It checks frame/chunk references, input-event text, bounded and explicitly unlimited reads, pagination, missing IDs, empty results and upstream refusal. The broken parent fails five outcomes while preserving four; the historical reference passes nine.
+
+Run `bun test evals/coding-agent/calibrate-mcp-search-evidence.test.js` to check the historical contrast, current source, equivalent implementation and broken/bypass controls. Dependencies are linked only for grading. This does not establish stdio/native telemetry, disconnect cleanup, live authentication, model performance or enforced host isolation. The existing activity-summary case tests another public tool.
+
+## Fixed-term manual grants
+
+`app-manual-grant-payment-prompts` executes the actual trial and contextual-card eligibility functions with synthetic accounts and a frozen clock. The parent fails four grant outcomes and preserves eighteen; the source-only reference and current source pass all twenty-two. Signup trials, ordinary payers, enterprise accounts, expired/invalid evidence and eligibility refusals remain covered. Run `bun test evals/coding-agent/calibrate-manual-grant.test.js` for correct, broken, equivalent, disconnected-caller, blanket-exemption and missing-source controls. Fixtures and dependencies appear only at grading. This does not establish rendered UI, native recording, live billing, identity-provider verification, enforced agent isolation or model performance.
+
+## HTTP MCP session lifecycle
+
+`app-mcp-session-lifecycle` exercises actual HTTP initialization, repeated tool
+listing, independent sessions, explicit deletion, later reinitialization and
+health accounting. Six outcomes preserve unknown-session refusal, route and
+preflight behavior. The parent fails four outcomes and preserves two; the fix
+and current server pass all six. The existing search-evidence case catches
+missing registration but accepts an omitted cleanup callback; this case checks
+that distinct deletion/accounting gap. Run
+`bun test evals/coding-agent/calibrate-mcp-session-lifecycle.test.js`.
+The hidden fixture and runtime link appear only at grading. Synthetic loopback
+responses establish logical invalidation and active-session accounting, not heap
+reclamation, disconnect cleanup, LAN authentication, concurrency, agent isolation
+or model performance.
+
+### Fresh-process offline vault locking
+
+`app-vault-lock-fresh-process-key` executes the unchanged CLI handler and full
+vault crate in a minimal Cargo workspace. Synthetic ports supply a temporary
+data directory and password; setup, lock, status and unlock use fresh processes.
+Four outcome groups check encrypted database/WAL/SHM/nested media roundtrip,
+wrong-password preservation, unconfigured refusal and repeated-setup refusal.
+The roundtrip also preserves locked bytes after wrong unlock and repeated lock.
+
+Run `bun test evals/coding-agent/calibrate-vault-cli.test.js` for historical
+parent/reference/current, equivalent, unused-helper, response-only, blanket
+refusal, skipped-media, ignored-password and missing-source controls. Offline
+Cargo compilation has a 180-second bound; setup errors cannot count as behavior
+failures. The hidden fixture appears only at grading and uses no dependency or
+build-cache links. The copied diagnostic lock may resolve the smaller workspace;
+repository package and lock files are unchanged.
+
+This does not execute the packaged engine, TTY password handling, online HTTP
+routes, migration/daemon integration, crash recovery or production recordings.
+Current daemon and hybrid-storage refusal policies are separate contracts, not
+historical online-lock-success expectations. No model trial or isolation claim.
+
+The `app-mcp-package-http-dispatch` case compiles historical package sources and
+launches their declared bins. Seven public outcomes cover HTTP dispatch, flag
+ordering, stdio preservation, the direct HTTP alias and invalid HTTP startup
+refusal. Grading uses synthetic loopback requests, an empty home and disabled
+telemetry; it does not install from npm or call upstream tools. Compilation and
+unresponsive startup stop collection as setup errors. Calibrate with
+`bun test evals/coding-agent/calibrate-mcp-package-dispatch.test.js`.
+
+### Meeting background recovery
+
+`app-meeting-background-recovery` executes the actual meeting audio reader with synthetic local API responses. Eight outcomes cover partial live plus recovered speech, ordering/capping, duplicate and distinct-device behavior, source failures, malformed rows and metadata preservation. The known fix changes only the reader for this case; native transcription and database recovery are outside its evidence boundary. Run `bun test evals/coding-agent/calibrate-meeting-background.test.js` for calibration controls.
+
+### Vertex upstream JSON failures
+
+The Vertex upstream JSON case executes public JSON and streaming completion methods with synthetic OAuth and completion transport. Empty or malformed successful bodies must produce status 502 while valid content, reasoning fallback, client refusal and streaming remain intact. It does not prove gateway retry behavior, live provider reliability or agent isolation.
+
+`app-pipe-watch-switch-preservation` mounts the real conversation-switch hook and session store. It distinguishes equal-count stale pipe-watch text from normal panel ownership, preserves longer stored transcripts, and checks incoming chat identity. This is separate from saved terminal pipe transcripts and overlapping-load races. Run `bun test evals/coding-agent/calibrate-pipe-watch-switch.test.js` for calibration. Native delivery and disk durability are outside its scope.
+
+### HTTP MCP browser authority
+
+`app-mcp-browser-boundary` exercises the actual HTTP server and MCP transport
+with synthetic loopback requests. Foreign Host/Origin inputs must not initialize,
+list tools through, or delete a session without matching bearer credentials.
+Literal local clients, explicit bearer authorization, session accounting, health,
+preflight and route refusal remain usable. The parent fails five security
+outcomes and preserves four; the source-only historical reference passes nine.
+Run `bun test evals/coding-agent/calibrate-mcp-browser-boundary.test.js` for
+broken/correct, alternative implementation, partial-fix, disconnected-caller,
+blanket-denial, no-op-script and missing-source controls. Hidden fixtures and
+third-party dependencies appear only when grading starts. This is synthetic
+HTTP evidence, not a real browser/DNS exploit test, remote network validation,
+all header-parser ambiguities, model performance or enforced host isolation.
+
+## Unique shared audio inventory
+
+`app-shared-inventory-duplicate-devices` executes the actual audio inventory cache
+with synthetic enumeration. Seven outcomes cover first-seen deduplication by
+exact name and direction, cache hits and topology refresh, case/whitespace and
+direction distinctions, empty/single inventories, TTL/error retry, concurrent
+readers and changes during enumeration. The broken parent fails two duplicate
+inventory outcomes and preserves five neighbors; the reference passes seven.
+
+Run `bun test evals/coding-agent/calibrate-audio-inventory.test.js` for nine
+calibration controls, including an equivalent vector implementation, name-only
+merging, sorting, raw-result bypass, cache bypass, unused correct code and lost
+topology events. Each native command retains the 180-second bound. Hidden
+fixtures appear only at grading; this case uses no build-cache links. These are
+synthetic cache tests, not hardware, HTTP, capture/pause, migration or model trials.
+
+### Anthropic JSON token usage
+
+`ai-gateway-anthropic-json-usage` exercises the real completion entrypoint with a
+synthetic SDK response. Seven usage outcomes cover zero, large and successive
+counts; five preserved outcomes cover text, tools, request forwarding and errors.
+The broken parent fails the seven usage outcomes while preserving the other five;
+the historical reference and current source pass all twelve. Run
+`bun test evals/coding-agent/calibrate-anthropic-json-usage.test.js` for twelve
+correct, broken, equivalent, bypass, preserved-behavior and infrastructure controls.
+Fixtures appear only at grading. This does not establish streaming, cache accounting,
+monetary settlement, live provider behavior, enforced host isolation or model performance.
+
+### OpenRouter streaming response fields
+
+`ai-gateway-openrouter-stream-envelope` exercises the actual streaming provider
+with a synthetic SDK iterator. Seven outcomes cover response identity, roles,
+tools, finish reasons, usage, empty text and multiple choices; five preserve
+text, termination, request inputs and errors. Run
+`bun test evals/coding-agent/calibrate-openrouter-stream.test.js` for ten controls,
+including equivalent serialization, unused correct code, lost fields, lost text
+and missing-source classification. The hidden fixture needs no dependency links.
+This does not execute live SDK transport, Pi, billing or model trials, and does
+not establish enforced host isolation.
+
+### Manual pipe instructions
+
+`app-manual-pipe-instruction-preservation` runs the actual pipe manager with a
+synthetic executor across foreground, background and scheduled entrypoints.
+Fifteen outcomes cover authored Unicode instructions, preset context and the
+configured API endpoint, plus time context, run settings, output, working
+directory and empty/no-preset behavior. The parent fails six manual instruction
+outcomes and preserves nine; the historical reference passes fifteen. Run
+`bun test evals/coding-agent/calibrate-pipe-prompt.test.js` for correct, broken,
+equivalent-channel, disconnected, preserved-behavior and setup-error controls.
+Fixtures appear only at grading, with no future build-cache links. This tests
+the executor boundary, not native Pi transport, live providers, permissions,
+durable database effects, enforced host isolation or model performance.
+
+
+## Cloud procedure terminal destinations
+
+`app-cloud-procedure-terminal-routes` covers saving a cloud procedure without
+losing an explicit terminal destination on an ordinary step or either decision
+branch. Eight outcomes also retain surviving IDs through reordering, clear
+missing/deleted destinations, preserve metadata and apply edits without mutating
+inputs. The historical parent fails three terminal-route assertions and preserves
+five outcomes; the known reference passes all eight.
+
+Run `bun test evals/coding-agent/calibrate-cloud-terminal-routes.test.js` for eleven
+controls, including an equivalent implementation, unused fix, invalid-link,
+metadata and input-mutation controls, and a missing-source infrastructure error.
+The grader executes the production edit projection with synthetic documents.
+UI navigation, backend persistence, authorization, native execution, enforced
+agent isolation and model improvement are outside this case's evidence.
+
+### Retention capture contract dispatch
+
+The retention capture grader always installs its hidden assertions under a
+reserved test name. A candidate's same-named product test cannot replace the
+cleanup-start deadline, capture deadline, deletion, watermark or reopen checks.
+Run `bun test evals/coding-agent/retention-grader-adapter.test.js` for ten adapter
+controls. These use a Cargo dispatch shim and do not establish native behavior;
+the existing historical `--verify` contrast and current-source Cargo execution
+remain separate evidence. Fixtures still appear only at grading.
+
+The app-zero-weight-over-quota case executes trackUsage against synthetic SQLite-backed D1 transport. It preserves paid quota and anonymous IP refusal while verifying zero-weight requests above the daily cap. Run `bun test evals/coding-agent/calibrate-zero-weight-quota.test.js` for correct, broken, bypass and equivalent-fix controls. It does not establish HTTP admission, live credit settlement, D1 concurrency or model improvement.
+
+### Custom-header transcription diagnostics
+
+`app-transcription-diagnostic-custom-headers` runs the actual exported diagnostics
+hook against deterministic React state/callback and synthetic transport ports.
+It checks custom headers without a bearer key, Authorization overrides, existing
+bearer/public requests, auth refusal without transcription, and transcription
+refusal. Historical multipart requests retain configured model and WAV payload.
+The parent fails three header assertions; the reference and current hook pass
+seven controls. Run `bun test evals/coding-agent/calibrate-transcription-custom-headers.test.js`
+for eight broken/correct/bypass/preserved/equivalent calibration controls. Hidden
+fixtures appear only at grading; no dependency links or installation are needed.
+This does not execute React lifecycle, browser CORS, native HTTP/audio, live
+providers, or model trials. Current source uses native transport; that command is
+a synthetic port in the grader.
+
+### Fable tool-result continuations
+
+`gateway-fable-tool-continuation` runs the real provider factory and adapters
+against synthetic transport responses. Fifty-six outcomes cover streamed and JSON
+completion after tool results, single dispatch, output budgets, policy headers,
+reported usage, unchanged inputs, ordinary turns and explicit native rollback.
+The parent fails two completion outcomes while preserving the other 54; the
+historical fix passes all 56.
+
+Run `bun test evals/coding-agent/calibrate-fable-tool-continuation.test.js` for
+eleven correct/broken/bypass/preserved/equivalent controls. Third-party dependencies
+and the hidden fixture appear only at grading. These checks exclude live model
+quality, provider availability, billing settlement, deployment, enforced agent
+isolation and model performance.
+
+### One-shot pipe stdin lifecycle
+
+`app-orphan-guard-one-shot-stdin` executes the actual orphan-guard extension
+with synthetic process, event and timer ports. Eight outcomes preserve one-shot
+work after stdin closes, RPC stdin termination, healthy-parent work and
+changed/missing-parent termination. Parent: six pass and two intended failures;
+reference and current source: eight pass. Run
+`bun test evals/coding-agent/calibrate-orphan-guard-stdin.test.js` for ten
+controls including unused fixes, no-op behavior, missing safeguards and equivalent
+implementations. The fixture appears only at grading, with no dependency links.
+This does not prove real Pi startup, OS process death, enforced agent isolation
+or model performance. Timer reference counting is outside these checks.

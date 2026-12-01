@@ -42,6 +42,54 @@ pub const STARTER_SKILLS: &[(&str, &str)] = &[
         "screenpipe-shareable-recap",
         include_str!("../assets/skills/screenpipe-shareable-recap/SKILL.md"),
     ),
+    (
+        "screenpipe-decision-history",
+        include_str!("../assets/skills/screenpipe-decision-history/SKILL.md"),
+    ),
+    (
+        "screenpipe-project-handoff",
+        include_str!("../assets/skills/screenpipe-project-handoff/SKILL.md"),
+    ),
+    (
+        "screenpipe-resume-work",
+        include_str!("../assets/skills/screenpipe-resume-work/SKILL.md"),
+    ),
+    (
+        "screenpipe-commitment-review",
+        include_str!("../assets/skills/screenpipe-commitment-review/SKILL.md"),
+    ),
+    (
+        "screenpipe-project-status",
+        include_str!("../assets/skills/screenpipe-project-status/SKILL.md"),
+    ),
+    (
+        "screenpipe-customer-context",
+        include_str!("../assets/skills/screenpipe-customer-context/SKILL.md"),
+    ),
+    (
+        "screenpipe-bug-report",
+        include_str!("../assets/skills/screenpipe-bug-report/SKILL.md"),
+    ),
+    (
+        "screenpipe-incident-timeline",
+        include_str!("../assets/skills/screenpipe-incident-timeline/SKILL.md"),
+    ),
+    (
+        "screenpipe-workflow-discovery",
+        include_str!("../assets/skills/screenpipe-workflow-discovery/SKILL.md"),
+    ),
+    (
+        "screenpipe-process-guide",
+        include_str!("../assets/skills/screenpipe-process-guide/SKILL.md"),
+    ),
+    (
+        "screenpipe-interview-synthesis",
+        include_str!("../assets/skills/screenpipe-interview-synthesis/SKILL.md"),
+    ),
+    (
+        "screenpipe-writing-context",
+        include_str!("../assets/skills/screenpipe-writing-context/SKILL.md"),
+    ),
 ];
 const MARKER: &str = ".screenpipe-starter-v1";
 
@@ -55,7 +103,10 @@ fn regular(path: &Path, directory: bool) -> io::Result<bool> {
         }
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "starter skill path must not be a symlink or special file",
+            format!(
+                "starter skill path must not be a symlink or special file: {}; existing files were preserved",
+                path.display()
+            ),
         )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -76,6 +127,21 @@ fn ensure_root(root: &Path) -> io::Result<()> {
     fs::create_dir_all(root)
 }
 
+/// Linked starter skills are user-managed collisions, just like unmarked
+/// regular files. We may use an existing readable skill, but never write or
+/// remove either the link or its target (including a linked ownership marker).
+fn linked_skill(dir: &Path) -> io::Result<bool> {
+    for path in [dir.to_path_buf(), dir.join("SKILL.md"), dir.join(MARKER)] {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 pub fn install_one(root: &Path, name: &str, content: &str) -> io::Result<PathBuf> {
     if !STARTER_SKILLS.iter().any(|(key, _)| *key == name) {
         return Err(io::Error::new(
@@ -85,9 +151,28 @@ pub fn install_one(root: &Path, name: &str, content: &str) -> io::Result<PathBuf
     }
     ensure_root(root)?;
     let dir = root.join(name);
+    let path = dir.join("SKILL.md");
+    if linked_skill(&dir)? {
+        // Checking the target type first avoids reading a pipe/device. A
+        // dangling link remains an actionable failure, not a claimed install.
+        let readable = fs::metadata(&path).and_then(|metadata| {
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "target is not a regular file",
+                ));
+            }
+            fs::read_to_string(&path)
+        });
+        return readable.map(|_| path.clone()).map_err(|error| {
+            io::Error::new(error.kind(), format!(
+                "linked starter skill is not a readable regular file: {}: {error}; repair the link and retry; existing files were preserved",
+                path.display()
+            ))
+        });
+    }
     regular(&dir, true)?;
     fs::create_dir_all(&dir)?;
-    let path = dir.join("SKILL.md");
     let marker = dir.join(MARKER);
     let exists = regular(&path, false)?;
     let owned = regular(&marker, false)?;
@@ -169,9 +254,15 @@ pub fn install_store(root: &Path) -> io::Result<Vec<PathBuf>> {
 
 pub fn is_current_or_custom(root: &Path, name: &str, content: &str) -> bool {
     let dir = root.join(name);
+    if !dir.join("SKILL.md").is_file() {
+        return false;
+    }
     let Ok(current) = fs::read_to_string(dir.join("SKILL.md")) else {
         return false;
     };
+    if linked_skill(&dir).unwrap_or(false) {
+        return true;
+    }
     if current == content {
         return true;
     }
@@ -187,6 +278,9 @@ pub fn remove_one(root: &Path, name: &str) -> io::Result<bool> {
     }
     ensure_root(root)?;
     let dir = root.join(name);
+    if linked_skill(&dir)? {
+        return Ok(false);
+    }
     if !regular(&dir, true)? {
         return Ok(false);
     }
@@ -230,7 +324,7 @@ mod tests {
     fn bundle_installs_and_is_idempotent() {
         let t = Temp::new();
         let paths = install(&t.0).unwrap();
-        assert_eq!(paths.len(), 8);
+        assert_eq!(paths.len(), STARTER_SKILLS.len());
         assert_eq!(install(&t.0).unwrap(), paths);
         for ((name, body), path) in STARTER_SKILLS.iter().zip(paths) {
             assert!(body.contains(&format!("name: {name}")));
@@ -287,15 +381,51 @@ mod tests {
         assert!(!t.0.join(name).exists());
     }
     #[test]
+    fn expanded_bundle_upgrades_store_without_resurrecting_deleted_or_edited_skills() {
+        let t = Temp::new();
+        // Simulate the original eight-workflow release and its persisted index.
+        let previous = &STARTER_SKILLS[..8];
+        for (name, body) in previous {
+            install_one(&t.0, name, body).unwrap();
+        }
+        fs::write(
+            t.0.join(".screenpipe-starters-installed-v1"),
+            previous
+                .iter()
+                .map(|(name, _)| format!("{name}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let deleted = previous[0].0;
+        fs::remove_dir_all(t.0.join(deleted)).unwrap();
+        let edited = t.0.join(previous[1].0).join("SKILL.md");
+        fs::write(&edited, "custom meeting preparation").unwrap();
+
+        install_store(&t.0).unwrap();
+        assert!(!t.0.join(deleted).exists());
+        assert_eq!(
+            fs::read_to_string(edited).unwrap(),
+            "custom meeting preparation"
+        );
+        for (name, body) in &STARTER_SKILLS[8..] {
+            assert_eq!(
+                fs::read_to_string(t.0.join(name).join("SKILL.md")).unwrap(),
+                *body
+            );
+        }
+        assert_eq!(install_store(&t.0).unwrap().len(), STARTER_SKILLS.len() - 1);
+    }
+
+    #[test]
     fn reject_unknown_names() {
         let t = Temp::new();
         assert!(install_one(&t.0, "../escape", "x").is_err());
     }
     #[cfg(unix)]
     #[test]
-    fn reject_links_at_root_directory_file_and_marker() {
+    fn reject_linked_roots_and_unreadable_linked_skills() {
         use std::os::unix::fs::symlink;
-        for part in ["root", "directory", "file", "marker"] {
+        for part in ["root", "directory", "marker"] {
             let t = Temp::new();
             let outside = Temp::new();
             let (name, body) = STARTER_SKILLS[0];
@@ -310,15 +440,78 @@ mod tests {
                 } else {
                     fs::create_dir(&dir).unwrap();
                     fs::write(outside.0.join("target"), "unchanged").unwrap();
-                    symlink(
-                        outside.0.join("target"),
-                        dir.join(if part == "file" { "SKILL.md" } else { MARKER }),
-                    )
-                    .unwrap();
+                    symlink(outside.0.join("target"), dir.join(MARKER)).unwrap();
                 }
             }
             assert!(install_one(&root, name, body).is_err());
             assert!(!outside.0.join("SKILL.md").exists());
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn preserve_linked_starters_across_install_refresh_and_disconnect() {
+        use std::os::unix::fs::symlink;
+        for part in ["directory", "file", "marker"] {
+            let t = Temp::new();
+            let outside = Temp::new();
+            let (name, _) = STARTER_SKILLS[0];
+            let dir = t.0.join(name);
+            let original = "user-managed recall skill";
+            fs::write(outside.0.join("SKILL.md"), original).unwrap();
+            if part == "directory" {
+                symlink(&outside.0, &dir).unwrap();
+            } else {
+                fs::create_dir(&dir).unwrap();
+                if part == "file" {
+                    symlink(outside.0.join("SKILL.md"), dir.join("SKILL.md")).unwrap();
+                } else {
+                    fs::write(dir.join("SKILL.md"), original).unwrap();
+                    symlink(outside.0.join("SKILL.md"), dir.join(MARKER)).unwrap();
+                }
+            }
+            let link = match part {
+                "directory" => dir.clone(),
+                "file" => dir.join("SKILL.md"),
+                _ => dir.join(MARKER),
+            };
+            let target = fs::read_link(&link).unwrap();
+            // Remaining starter skills still install despite the collision.
+            assert_eq!(install(&t.0).unwrap().len(), STARTER_SKILLS.len());
+            install_one(&t.0, name, "new bundled version").unwrap();
+            assert!(is_current_or_custom(&t.0, name, "new bundled version"));
+            assert!(!remove_one(&t.0, name).unwrap());
+            assert_eq!(fs::read_link(&link).unwrap(), target);
+            assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), original);
+            assert_eq!(
+                fs::read_to_string(outside.0.join("SKILL.md")).unwrap(),
+                original
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_link_reports_path_preserves_link_and_recovers_after_repair() {
+        use std::os::unix::fs::symlink;
+        let t = Temp::new();
+        let outside = Temp::new();
+        let (name, body) = STARTER_SKILLS[0];
+        let dir = t.0.join(name);
+        let target = outside.0.join("missing");
+        symlink(&target, &dir).unwrap();
+        let error = install_one(&t.0, name, body).unwrap_err().to_string();
+        assert!(error.contains(&dir.join("SKILL.md").display().to_string()));
+        assert!(error.contains("repair the link and retry"));
+        assert!(!is_current_or_custom(&t.0, name, body));
+        assert!(!remove_one(&t.0, name).unwrap());
+        assert_eq!(fs::read_link(&dir).unwrap(), target);
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("SKILL.md"), "repaired user skill").unwrap();
+        install_one(&t.0, name, body).unwrap();
+        assert!(is_current_or_custom(&t.0, name, body));
+        assert_eq!(
+            fs::read_to_string(target.join("SKILL.md")).unwrap(),
+            "repaired user skill"
+        );
     }
 }

@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   listen: vi.fn(),
   ensureApiReady: vi.fn(),
   nativeTimelineIsAvailable: vi.fn(),
+  nativeTimelineNavigate: vi.fn(),
   getStorageMigrationActivity: vi.fn(),
   onMigrationActivity: (_: { payload: { busy: boolean; message: string } }) => {},
 }));
@@ -35,7 +36,7 @@ vi.mock("posthog-js", () => ({
 vi.mock("@/lib/utils/tauri", () => ({
   commands: {
     nativeTimelineIsAvailable: mocks.nativeTimelineIsAvailable,
-    nativeTimelineNavigate: vi.fn(),
+    nativeTimelineNavigate: mocks.nativeTimelineNavigate,
     openSearchWindow: vi.fn(),
     showWindow: vi.fn(),
     getStorageMigrationActivity: mocks.getStorageMigrationActivity,
@@ -79,6 +80,8 @@ import { NativeTimeline, NativeTimelineBridge } from "./native-timeline";
 import { StorageMigrationGate } from "../storage-migration-gate";
 
 class ResizeObserverMock {
+  static notify: () => void = () => {};
+  constructor(callback: () => void) { ResizeObserverMock.notify = callback; }
   observe() {}
   disconnect() {}
   unobserve() {}
@@ -89,6 +92,7 @@ describe("native timeline startup API config", () => {
 
   beforeEach(() => {
     mocks.emit.mockReset().mockResolvedValue(undefined);
+    mocks.nativeTimelineNavigate.mockReset().mockResolvedValue(true);
     mocks.listen.mockReset().mockResolvedValue(vi.fn());
     mocks.nativeTimelineIsAvailable.mockReset().mockResolvedValue(true);
     mocks.getStorageMigrationActivity.mockReset().mockResolvedValue({ busy: false, message: "" });
@@ -147,6 +151,97 @@ describe("native timeline startup API config", () => {
         }),
       );
     });
+  });
+
+  it("detaches when switching workspaces hides the timeline and reattaches on return", async () => {
+    const { rerender } = render(
+      <div style={{ display: "block" }}><NativeTimeline fallback={<div>react fallback</div>} /></div>,
+    );
+    await act(async () => { resolveApiReady?.(); });
+    await waitFor(() => expect(mocks.emit).toHaveBeenCalledWith("native-timeline-attach", expect.anything()));
+    mocks.emit.mockClear();
+
+    const rect = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+    const visibleRect = rect();
+    rect.mockReturnValue({ ...visibleRect, width: 0, height: 0 });
+    rerender(<div style={{ display: "none" }}><NativeTimeline fallback={<div>react fallback</div>} /></div>);
+    act(() => ResizeObserverMock.notify());
+    await waitFor(() => expect(mocks.emit).toHaveBeenCalledWith("native-timeline-detach", { windowLabel: "home" }));
+    expect(mocks.emit).not.toHaveBeenCalledWith("native-timeline-attach", expect.anything());
+    // Workflows keeps mutating the DOM while this hidden timeline stays mounted.
+    vi.useFakeTimers();
+    try {
+      act(() => ResizeObserverMock.notify());
+      await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+      expect(mocks.emit).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+    mocks.emit.mockClear();
+
+    rect.mockReturnValue(visibleRect);
+    rerender(<div style={{ display: "block" }}><NativeTimeline fallback={<div>react fallback</div>} /></div>);
+    act(() => ResizeObserverMock.notify());
+    await waitFor(() => expect(mocks.emit).toHaveBeenCalledWith("native-timeline-attach", expect.anything()));
+  });
+
+  it("does not keep pulling the playhead back after a starred timestamp is accepted", async () => {
+    mocks.nativeTimelineNavigate.mockResolvedValue(true);
+    render(<NativeTimeline fallback={<div>react fallback</div>} />);
+    await act(async () => { resolveApiReady?.(); });
+    const handler = (name: string) => mocks.listen.mock.calls.find(
+      ([eventName]) => eventName === name,
+    )![1];
+    act(() => handler("native-timeline-attached")({ payload: { windowLabel: "home", ok: true } }));
+    vi.useFakeTimers();
+    try {
+      act(() => handler("navigate-to-timestamp")({ payload: "2026-10-02T17:00:00.000Z" }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(mocks.nativeTimelineNavigate).toHaveBeenCalledTimes(1);
+      // Once the jump lands, scrubbing elsewhere must remain the user's choice.
+      await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+      expect(mocks.nativeTimelineNavigate).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries an unloaded day and stops after it selects the requested time", async () => {
+    mocks.nativeTimelineNavigate.mockResolvedValueOnce(false).mockResolvedValue(true);
+    render(<NativeTimeline fallback={<div>react fallback</div>} />);
+    await act(async () => { resolveApiReady?.(); });
+    const handler = (name: string) => mocks.listen.mock.calls.find(([eventName]) => eventName === name)![1];
+    act(() => handler("native-timeline-attached")({ payload: { windowLabel: "home", ok: true } }));
+    vi.useFakeTimers();
+    try {
+      act(() => handler("navigate-to-timestamp")({ payload: "2026-10-02T17:00:00.000Z" }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(mocks.nativeTimelineNavigate).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(mocks.nativeTimelineNavigate).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
+      expect(mocks.nativeTimelineNavigate).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not overlap a slow jump or let it clear a newer request", async () => {
+    let finishOld!: (value: boolean) => void;
+    mocks.nativeTimelineNavigate.mockImplementationOnce(() => new Promise<boolean>((resolve) => { finishOld = resolve; }));
+    render(<NativeTimeline fallback={<div>react fallback</div>} />);
+    await act(async () => { resolveApiReady?.(); });
+    const handler = (name: string) => mocks.listen.mock.calls.find(([eventName]) => eventName === name)![1];
+    act(() => handler("native-timeline-attached")({ payload: { windowLabel: "home", ok: true } }));
+    vi.useFakeTimers();
+    try {
+      act(() => handler("navigate-to-timestamp")({ payload: "2026-10-02T17:00:00.000Z" }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(mocks.nativeTimelineNavigate).toHaveBeenCalledTimes(1);
+      mocks.nativeTimelineNavigate.mockResolvedValue(false);
+      act(() => handler("navigate-to-timestamp")({ payload: "2026-10-03T17:00:00.000Z" }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await act(async () => { finishOld(true); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(mocks.nativeTimelineNavigate).toHaveBeenCalledTimes(3);
+      expect(mocks.nativeTimelineNavigate).toHaveBeenLastCalledWith("2026-10-03T17:00:00.000Z", null);
+    } finally { vi.useRealTimers(); }
   });
 
   it("routes the native timeline sidebar shortcut back to its Home shell", async () => {

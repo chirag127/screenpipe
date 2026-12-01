@@ -9,12 +9,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use screenpipe_connect::connections::{bee, build_default_client, telegram, ConnectionManager};
+use screenpipe_connect::connections::{
+    bee, build_default_client, imap, require_str, telegram, ConnectionManager,
+};
 use screenpipe_connect::oauth::{self as oauth_store, OAuthCallbackResult, PENDING_OAUTH};
 use screenpipe_connect::whatsapp::WhatsAppGateway;
 use screenpipe_secrets::SecretStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -1075,6 +1078,9 @@ pub struct GoogleCalendarEventsQuery {
     /// complete snapshot. Interactive callers still receive healthy accounts.
     #[serde(default)]
     pub require_complete: bool,
+    /// Return independent account snapshots for deletion-aware publishers.
+    #[serde(default)]
+    pub account_snapshots: bool,
 }
 
 #[derive(Deserialize)]
@@ -1210,60 +1216,97 @@ async fn gcal_events(
     Query(params): Query<GoogleCalendarEventsQuery>,
 ) -> (StatusCode, Json<Value>) {
     let client = build_default_client();
-    match gcal_events_inner(&client, params, &state.secret_store).await {
+    let snapshots = gcal_account_snapshots(
+        &client,
+        &params,
+        &state.secret_store,
+        "https://www.googleapis.com/calendar/v3/",
+    )
+    .await;
+    if params.account_snapshots {
+        return (StatusCode::OK, Json(json!(snapshots)));
+    }
+    let mut lists = Vec::new();
+    let mut first_error = None;
+    for snapshot in snapshots {
+        if let Some(events) = snapshot.events {
+            lists.push(events);
+        } else if first_error.is_none() {
+            let cause = snapshot
+                .error
+                .unwrap_or_else(|| "Google Calendar account refresh failed".into());
+            first_error = Some(if snapshot.auth_required {
+                GcalAuthError { message: cause }.into()
+            } else {
+                anyhow::anyhow!(cause)
+            });
+        }
+    }
+    match finish_gcal_snapshot(lists, first_error, params.require_complete) {
         Ok(events) => (StatusCode::OK, Json(json!(events))),
         Err(e) => gcal_events_error_response(&e),
     }
 }
 
-async fn gcal_events_inner(
+#[derive(Serialize)]
+struct GoogleAccountSnapshot {
+    instance: Option<String>,
+    // None means failed, never deleted. An empty list is a successful refresh.
+    events: Option<Vec<Value>>,
+    error: Option<String>,
+    #[serde(skip)]
+    auth_required: bool,
+}
+
+async fn gcal_account_snapshots(
     client: &reqwest::Client,
-    params: GoogleCalendarEventsQuery,
+    params: &GoogleCalendarEventsQuery,
     secret_store: &Option<Arc<SecretStore>>,
-) -> anyhow::Result<Vec<Value>> {
-    let hours_back = params.hours_back.unwrap_or(1);
-    let hours_ahead = params.hours_ahead.unwrap_or(8);
-
-    // No explicit account while several are connected: merge every account's
-    // events instead of refusing. Callers that predate multi-account support
-    // (the app's 60s calendar poller, live meeting notes, pipes, chat tools)
-    // all pass no instance — refusing turned "user connected a 2nd Google
-    // account" into "calendar looks disconnected everywhere". A read-only
-    // merge matches what the meeting-notes UI already does client-side.
-    if params.instance.is_none() {
-        let connected =
+    api_base: &str,
+) -> Vec<GoogleAccountSnapshot> {
+    let accounts = match &params.instance {
+        Some(instance) => vec![Some(instance.clone())],
+        None => {
             oauth_store::list_connected_oauth_instances(secret_store.as_deref(), "google-calendar")
-                .await;
-        if connected.len() > 1 {
-            let mut lists = Vec::new();
-            let mut first_err: Option<anyhow::Error> = None;
-            for inst in &connected {
-                let label = inst.as_deref().unwrap_or("primary");
-                let events = match gcal_token(client, inst.as_deref(), secret_store).await {
-                    Ok(token) => {
-                        gcal_fetch_events(client, &token, label, hours_back, hours_ahead).await
-                    }
-                    Err(e) => Err(e),
-                };
-                match events {
-                    Ok(events) => lists.push(events),
-                    Err(e) => {
-                        // Interactive callers keep healthy accounts. The
-                        // publisher requires a complete deletion-safe snapshot.
-                        tracing::warn!("google-calendar: account '{label}' failed: {e:#}");
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-            }
-            return finish_gcal_snapshot(lists, first_err, params.require_complete);
+                .await
         }
-    }
-
-    let token = gcal_token(client, params.instance.as_deref(), secret_store).await?;
-    let label = params.instance.as_deref().unwrap_or("primary");
-    gcal_fetch_events(client, &token, label, hours_back, hours_ahead).await
+    };
+    use futures::StreamExt;
+    futures::stream::iter(accounts)
+        .map(|instance| async move {
+            let label = instance.as_deref().unwrap_or("primary");
+            let result = match gcal_token(client, instance.as_deref(), secret_store).await {
+                Ok(token) => {
+                    gcal_fetch_all_calendars(
+                        client,
+                        api_base,
+                        &token,
+                        label,
+                        params.hours_back.unwrap_or(1),
+                        params.hours_ahead.unwrap_or(8),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            let auth_required = result
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.is::<GcalAuthError>());
+            let (events, error) = match result {
+                Ok(events) => (Some(events), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+            GoogleAccountSnapshot {
+                instance,
+                events,
+                error,
+                auth_required,
+            }
+        })
+        .buffered(4)
+        .collect()
+        .await
 }
 
 fn finish_gcal_snapshot(
@@ -1277,46 +1320,107 @@ fn finish_gcal_snapshot(
         anyhow::bail!("incomplete Google Calendar snapshot: {error}");
     }
     if lists.is_empty() {
-        return Err(first_err
-            .unwrap_or_else(|| anyhow::anyhow!("no Google Calendar account could be queried")));
+        return Err(first_err.unwrap_or_else(|| {
+            GcalAuthError {
+                message: "no Google Calendar account connected".into(),
+            }
+            .into()
+        }));
     }
     Ok(merge_gcal_events(lists))
 }
 
-/// Fetch and normalize one account's events from the Google Calendar API.
-/// `calendar_label` lands in `calendarName` so multi-account callers can tell
-/// which account an event came from.
-async fn gcal_fetch_events(
+/// Fetch visible, owned calendars and all their event pages for one account atomically.
+async fn gcal_fetch_all_calendars(
     client: &reqwest::Client,
+    base: &str,
     token: &str,
-    calendar_label: &str,
+    account_label: &str,
     hours_back: i64,
     hours_ahead: i64,
 ) -> anyhow::Result<Vec<Value>> {
+    let base = reqwest::Url::parse(base)?;
+    let mut calendars = gcal_fetch_items(
+        client
+            .get(base.join("users/me/calendarList")?)
+            .bearer_auth(token)
+            .query(&[
+                ("minAccessRole", "owner"),
+                ("showHidden", "false"),
+                ("maxResults", "250"),
+            ]),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("calendar_list: {e}"))?;
+    // Prefer the existing primary ID when an invitation is copied to another calendar.
+    calendars.sort_by_key(|calendar| calendar["primary"].as_bool() != Some(true));
     let now = chrono::Utc::now();
     let time_min = (now - chrono::Duration::hours(hours_back)).to_rfc3339();
     let time_max = (now + chrono::Duration::hours(hours_ahead)).to_rfc3339();
-
-    let request = client
-        .get("https://www.googleapis.com/calendar/v3/calendars/primary/events")
-        .bearer_auth(token)
-        .query(&[
+    let mut lists = Vec::new();
+    for calendar in calendars {
+        // Read/write access to someone else's calendar does not make its
+        // meetings the connected user's. Keep this check even if a provider
+        // response includes entries excluded by the calendar-list query.
+        if calendar["deleted"].as_bool() == Some(true)
+            || calendar["hidden"].as_bool() == Some(true)
+            || calendar["accessRole"].as_str() != Some("owner")
+        {
+            continue;
+        }
+        let id = calendar["id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("calendar_list: missing calendar id"))?;
+        let mut url = base.clone();
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid calendar API URL"))?
+            .pop_if_empty()
+            .extend(["calendars", id, "events"]);
+        // Preserve the primary calendar's previous label/identity. Other calendars
+        // use their stable ID rather than their mutable display title.
+        let label = if calendar["primary"].as_bool() == Some(true) {
+            account_label.to_string()
+        } else {
+            format!("{account_label} / {id}")
+        };
+        let request = client.get(url).bearer_auth(token).query(&[
             ("timeMin", time_min.as_str()),
             ("timeMax", time_max.as_str()),
             ("singleEvents", "true"),
             ("orderBy", "startTime"),
-            ("maxResults", "50"),
+            ("maxResults", "250"),
             ("conferenceDataVersion", "1"),
         ]);
-    gcal_fetch_pages(request, calendar_label).await
+        let mut events = gcal_fetch_pages(request, &label)
+            .await
+            .map_err(|e| anyhow::anyhow!("calendar_events: {e}"))?;
+        if calendar["primary"].as_bool() != Some(true) {
+            for event in &mut events {
+                if let Some(event_id) = event["id"].as_str().filter(|id| !id.is_empty()) {
+                    event["id"] = json!(format!("{id}:{event_id}"));
+                }
+            }
+        }
+        lists.push(events);
+    }
+    Ok(merge_gcal_events(lists))
 }
 
 async fn gcal_fetch_pages(
     request: reqwest::RequestBuilder,
     calendar_label: &str,
 ) -> anyhow::Result<Vec<Value>> {
+    Ok(gcal_fetch_items(request)
+        .await?
+        .into_iter()
+        .filter(google_calendar_event_is_available)
+        .map(|item| google_calendar_event_json(&item, calendar_label))
+        .collect())
+}
+
+async fn gcal_fetch_items(request: reqwest::RequestBuilder) -> anyhow::Result<Vec<Value>> {
     let mut page_token: Option<String> = None;
-    let mut events = Vec::new();
+    let mut items = Vec::new();
     loop {
         let mut page = request
             .try_clone()
@@ -1324,24 +1428,33 @@ async fn gcal_fetch_pages(
         if let Some(token) = &page_token {
             page = page.query(&[("pageToken", token)]);
         }
-        let resp: Value = page.send().await?.error_for_status()?.json().await?;
-        let items = resp["items"].as_array().cloned().unwrap_or_default();
-        events.extend(
-            items
-                .into_iter()
-                .filter(google_calendar_event_is_available)
-                .map(|item| google_calendar_event_json(&item, calendar_label)),
-        );
+        let resp: Value = page
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?
+            .error_for_status()
+            .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
+        if let Some(values) = resp.get("items") {
+            items.extend(
+                values
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("invalid calendar items"))?
+                    .iter()
+                    .cloned(),
+            );
+        }
         page_token = resp["nextPageToken"]
             .as_str()
-            .filter(|token| !token.is_empty())
+            .filter(|t| !t.is_empty())
             .map(str::to_owned);
         if page_token.is_none() {
             break;
         }
     }
-
-    Ok(events)
+    Ok(items)
 }
 
 fn google_calendar_event_is_available(item: &Value) -> bool {
@@ -1379,29 +1492,33 @@ fn google_calendar_event_json(item: &Value, calendar_label: &str) -> Value {
 
     json!({
         "id": item["id"].as_str().unwrap_or(""),
+        "iCalUID": item["iCalUID"].as_str(),
         "title": item["summary"].as_str().unwrap_or(""),
         "start": start,
         "end": end,
         "attendees": attendees,
         "location": item["location"].as_str(),
         "meetingUrl": meeting_url,
+        "excludeFromMeetingDetection": google_calendar_event_is_reference_reminder(item),
         "calendarName": calendar_label,
         "isAllDay": is_all_day,
     })
 }
 
-/// Merge per-account Google Calendar event lists into one timeline. An invite
-/// visible in more than one connected account keeps its Google event id, so
-/// duplicates are dropped by id (first account wins). Sorted by start time;
-/// timestamps are compared as instants because each account's events carry
-/// that calendar's own UTC offset.
+/// Merge copies of the same invitation by iCalUID and occurrence time. Keep
+/// recurring occurrences distinct; older payloads fall back to their event ID.
 fn merge_gcal_events(lists: Vec<Vec<Value>>) -> Vec<Value> {
     let mut seen = std::collections::HashSet::new();
     let mut merged: Vec<Value> = Vec::new();
     for list in lists {
         for event in list {
             let id = event["id"].as_str().unwrap_or("");
-            if !id.is_empty() && !seen.insert(id.to_string()) {
+            let key = event["iCalUID"]
+                .as_str()
+                .filter(|uid| !uid.is_empty())
+                .map(|uid| format!("uid:{uid}:{}", gcal_event_start_epoch(&event)))
+                .or_else(|| (!id.is_empty()).then(|| format!("id:{id}")));
+            if key.is_some_and(|key| !seen.insert(key)) {
                 continue;
             }
             merged.push(event);
@@ -1428,7 +1545,29 @@ fn gcal_event_start_epoch(event: &Value) -> i64 {
     i64::MAX
 }
 
+// A free personal reminder may reference a later call in its notes. Decide
+// before normalization loses URL provenance; keep the event and reference URL
+// available to calendar readers, but not to automatic meeting consumers.
+fn google_calendar_event_is_reference_reminder(item: &Value) -> bool {
+    item["transparency"].as_str() == Some("transparent")
+        && !item["attendees"].as_array().is_some_and(|attendees| {
+            attendees.iter().any(|attendee| {
+                attendee["self"].as_bool() != Some(true)
+                    && attendee["resource"].as_bool() != Some(true)
+            })
+        })
+        && google_calendar_conference_url(item).is_none()
+        && extract_meeting_url(item["location"].as_str()).is_none()
+        && extract_meeting_url(item["description"].as_str()).is_some()
+}
+
 fn google_calendar_meeting_url(item: &Value) -> Option<String> {
+    google_calendar_conference_url(item)
+        .or_else(|| extract_meeting_url(item["location"].as_str()))
+        .or_else(|| extract_meeting_url(item["description"].as_str()))
+}
+
+fn google_calendar_conference_url(item: &Value) -> Option<String> {
     item["hangoutLink"]
         .as_str()
         .and_then(|s| normalize_meeting_url(Some(s.to_string())))
@@ -1444,8 +1583,6 @@ fn google_calendar_meeting_url(item: &Value) -> Option<String> {
                         .and_then(|uri| normalize_meeting_url(Some(uri.to_string())))
                 })
         })
-        .or_else(|| extract_meeting_url(item["location"].as_str()))
-        .or_else(|| extract_meeting_url(item["description"].as_str()))
 }
 
 fn normalize_meeting_url(raw: Option<String>) -> Option<String> {
@@ -1513,27 +1650,93 @@ struct ImapMessagesQuery {
     limit: Option<usize>,
     mailbox: Option<String>,
     query: Option<String>,
+    instance: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ImapMailboxQuery {
     mailbox: Option<String>,
+    instance: Option<String>,
+    uid_validity: Option<u32>,
 }
 
-/// Load stored IMAP credentials or produce the standard "not connected" error.
+#[derive(Deserialize)]
+struct ImapChangesQuery {
+    mailbox: Option<String>,
+    instance: Option<String>,
+    after_uid: Option<u32>,
+    uid_validity: Option<u32>,
+}
+
+/// POST /connections/imap/accounts — save a tested account without replacing
+/// an existing default. The manager lock serializes deciding which slot to use.
+async fn save_imap_account(
+    State(state): State<ConnectionsState>,
+    Json(body): Json<ConnectRequest>,
+) -> (StatusCode, Json<Value>) {
+    let mgr = state.cm.lock().await;
+    match store_imap_account(&mgr, body.credentials).await {
+        Ok(instance) => (StatusCode::OK, Json(json!({ "instance": instance }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn store_imap_account(
+    mgr: &ConnectionManager,
+    credentials: Map<String, Value>,
+) -> anyhow::Result<Option<String>> {
+    let identity = imap::account_identity(&credentials)?;
+    anyhow::ensure!(!identity.0.is_empty(), "IMAP host is required");
+    anyhow::ensure!(!identity.2.is_empty(), "IMAP username is required");
+    anyhow::ensure!(
+        !require_str(&credentials, "password")?.trim().is_empty(),
+        "IMAP password is required"
+    );
+    let accounts = mgr.get_all_instances("imap").await?;
+    let existing_account = accounts.iter().find(|(_, conn)| {
+        imap::account_identity(&conn.credentials).is_ok_and(|saved| saved == identity)
+    });
+    let instance = match existing_account {
+        Some((instance, _)) => instance.clone(),
+        None => {
+            // A previously disconnected account must keep its selector on
+            // reconnect, even if all accounts were removed in the meantime.
+            // The unqualified slot remains reserved for the existing default.
+            let key = serde_json::to_vec(&identity)?;
+            Some(format!("{:x}", Sha256::digest(key)))
+        }
+    };
+    mgr.connect_instance("imap", instance.as_deref(), credentials)
+        .await?;
+    Ok(instance)
+}
+
+/// A missing selected account must never fall back to a different inbox.
 async fn imap_creds(
     state: &ConnectionsState,
+    instance: Option<&str>,
 ) -> Result<Map<String, Value>, (StatusCode, Json<Value>)> {
-    let creds = {
+    let connection = {
         let cm = state.cm.lock().await;
-        cm.get_credentials("imap").await
+        cm.get_saved_instance("imap", instance).await
     };
-    match creds {
-        Ok(Some(c)) if !c.is_empty() => Ok(c),
+    match connection {
+        Ok(Some(c)) if c.enabled && !c.credentials.is_empty() => Ok(c.credentials),
+        Ok(_) if instance.is_some() => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "The selected IMAP account is disconnected. Reconnect it in Settings → Connections.",
+                "reason": "imap_account_not_connected",
+                "connected": false,
+            })),
+        )),
         Ok(_) => Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({
-                "error": "Email inbox (IMAP) is not connected. Connect it from the Connections page in the desktop app.",
+                "error": "The default IMAP inbox is disconnected. Select a connected inbox or add an account in Settings → Connections.",
                 "reason": "auth_required",
                 "connected": false,
             })),
@@ -1550,20 +1753,13 @@ async fn imap_messages(
     State(state): State<ConnectionsState>,
     Query(q): Query<ImapMessagesQuery>,
 ) -> (StatusCode, Json<Value>) {
-    let creds = match imap_creds(&state).await {
+    let creds = match imap_creds(&state, q.instance.as_deref()).await {
         Ok(c) => c,
         Err(e) => return e,
     };
     let limit = q.limit.unwrap_or(20).clamp(1, 100);
     let mailbox = q.mailbox.as_deref().unwrap_or("INBOX");
-    match screenpipe_connect::connections::imap::list_messages(
-        &creds,
-        mailbox,
-        limit,
-        q.query.as_deref(),
-    )
-    .await
-    {
+    match imap::list_messages(&creds, mailbox, limit, q.query.as_deref()).await {
         Ok(messages) => (StatusCode::OK, Json(json!({ "messages": messages }))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1578,27 +1774,87 @@ async fn imap_message(
     Path(uid): Path<u32>,
     Query(q): Query<ImapMailboxQuery>,
 ) -> (StatusCode, Json<Value>) {
-    let creds = match imap_creds(&state).await {
+    let creds = match imap_creds(&state, q.instance.as_deref()).await {
         Ok(c) => c,
         Err(e) => return e,
     };
     let mailbox = q.mailbox.as_deref().unwrap_or("INBOX");
-    match screenpipe_connect::connections::imap::get_message(&creds, mailbox, uid).await {
+    match imap::get_message(&creds, mailbox, uid, q.uid_validity).await {
         Ok(message) => (StatusCode::OK, Json(message)),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("{e:#}") })),
-        ),
+        Err(e) => match e.downcast_ref::<imap::UidValidityChanged>() {
+            Some(reset) => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": reset.to_string(),
+                    "reason": "imap_uid_validity_changed",
+                    "expected_uid_validity": reset.expected,
+                    "uid_validity": reset.actual,
+                })),
+            ),
+            None => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{e:#}") })),
+            ),
+        },
+    }
+}
+
+/// GET /connections/imap/changes — initialize a pipe cursor or read its next batch.
+async fn imap_changes(
+    State(state): State<ConnectionsState>,
+    Query(q): Query<ImapChangesQuery>,
+) -> (StatusCode, Json<Value>) {
+    if q.uid_validity.is_some() && q.after_uid.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "IMAP uid_validity requires after_uid" })),
+        );
+    }
+    let creds = match imap_creds(&state, q.instance.as_deref()).await {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let mailbox = q.mailbox.as_deref().unwrap_or("INBOX");
+    match imap::trigger_page(
+        &creds,
+        mailbox,
+        q.after_uid,
+        q.uid_validity,
+        screenpipe_core::pipes::connection_triggers::MAX_ITEMS_PER_FIRE as u32,
+    )
+    .await
+    {
+        Ok(page) => (StatusCode::OK, Json(json!(page))),
+        Err(error) => {
+            // Record the originating cause in the engine log collected by the
+            // normal feedback report. The cursor stays pending on every error.
+            tracing::warn!(
+                after_uid = ?q.after_uid,
+                uid_validity = ?q.uid_validity,
+                error = %format_args!("{error:#}"),
+                "IMAP pipe could not read a mailbox page; cursor unchanged"
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": format!("{error:#}"),
+                    "reason": "imap_trigger_read_failed",
+                })),
+            )
+        }
     }
 }
 
 /// GET /connections/imap/mailboxes — list folder names.
-async fn imap_mailboxes(State(state): State<ConnectionsState>) -> (StatusCode, Json<Value>) {
-    let creds = match imap_creds(&state).await {
+async fn imap_mailboxes(
+    State(state): State<ConnectionsState>,
+    Query(q): Query<ImapMailboxQuery>,
+) -> (StatusCode, Json<Value>) {
+    let creds = match imap_creds(&state, q.instance.as_deref()).await {
         Ok(c) => c,
         Err(e) => return e,
     };
-    match screenpipe_connect::connections::imap::list_mailboxes(&creds).await {
+    match imap::list_mailboxes(&creds).await {
         Ok(mailboxes) => (StatusCode::OK, Json(json!({ "mailboxes": mailboxes }))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1880,6 +2136,24 @@ fn resolve_auth(
                 .or(from_oauth)
                 .map(|k| ResolvedAuth::Header("Authorization".into(), format!("Token {}", k)))
                 .unwrap_or(ResolvedAuth::None)
+        }
+        ProxyAuth::OAuth1Token {
+            consumer_key,
+            token_key,
+        } => {
+            let credential = |key| {
+                creds
+                    .and_then(|c| c.get(key))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+            };
+            match (credential(*consumer_key), credential(*token_key)) {
+                (Some(key), Some(token)) => ResolvedAuth::Header(
+                    "Authorization".into(),
+                    screenpipe_connect::connections::oauth1_token_header(key, token),
+                ),
+                _ => ResolvedAuth::None,
+            }
         }
         ProxyAuth::Header {
             name,
@@ -3547,9 +3821,11 @@ where
             axum::routing::delete(gcal_disconnect),
         )
         // IMAP inbox routes (must be before /:id to avoid conflict)
+        .route("/imap/accounts", post(save_imap_account))
         .route("/imap/messages", get(imap_messages))
         .route("/imap/messages/:uid", get(imap_message))
         .route("/imap/mailboxes", get(imap_mailboxes))
+        .route("/imap/changes", get(imap_changes))
         // Slack-specific send route (must be before /:id to avoid conflict)
         .route("/slack/send", post(slack_send))
         .route("/slack/search", get(slack_search))
@@ -4144,6 +4420,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn imap_account_routes_preserve_the_legacy_default_and_never_fall_back() {
+        async fn request(
+            app: &Router,
+            method: &str,
+            uri: &str,
+            body: Value,
+        ) -> (StatusCode, Value) {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        let dir = TempDir::new().unwrap();
+        let screenpipe_dir = dir.path().to_path_buf();
+        let cm = Arc::new(Mutex::new(ConnectionManager::new(
+            screenpipe_dir.clone(),
+            None,
+        )));
+        let app = router(
+            cm.clone(),
+            Arc::new(Mutex::new(WhatsAppGateway::new(screenpipe_dir.clone()))),
+            screenpipe_dir,
+            None,
+            crate::routes::browser::BrowserBridge::new(),
+            BrowserRegistry::new(),
+            None,
+        );
+
+        let legacy = json!({"credentials": {
+            "imap_host": "imap.example.com", "imap_port": "993",
+            "username": "personal@example.com", "password": "legacy-secret"
+        }});
+        assert_eq!(
+            request(&app, "PUT", "/imap", legacy).await.0,
+            StatusCode::OK
+        );
+        let work = json!({"credentials": {
+            "imap_host": "imap.example.com", "imap_port": "993",
+            "username": "work@example.com", "password": "work-secret"
+        }});
+        let (status, saved) = request(&app, "POST", "/imap/accounts", work.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let instance = saved["instance"].as_str().unwrap();
+        assert_eq!(
+            request(&app, "POST", "/imap/accounts", work.clone()).await,
+            (StatusCode::OK, saved.clone())
+        );
+
+        let (_, listed) = request(&app, "GET", "/imap/instances", Value::Null).await;
+        let accounts = listed["instances"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0]["instance"], Value::Null);
+        assert_eq!(
+            accounts[0]["credentials"]["username"],
+            "personal@example.com"
+        );
+        assert_eq!(accounts[1]["instance"], instance);
+        assert_eq!(accounts[1]["credentials"]["username"], "work@example.com");
+        assert!(accounts
+            .iter()
+            .all(|account| account["credentials"].get("password").is_none()));
+
+        let context = screenpipe_connect::connections::render_context(dir.path(), 3030, None).await;
+        assert!(context.contains("GET /connections/imap/instances"));
+        assert!(context.contains("instance query parameter"));
+        assert!(context.contains(instance));
+        assert!(!context.contains("legacy-secret"));
+        assert!(!context.contains("work-secret"));
+
+        for route in [
+            "/imap/mailboxes",
+            "/imap/messages",
+            "/imap/messages/42",
+            "/imap/changes",
+        ] {
+            let (status, error) = request(
+                &app,
+                "GET",
+                &format!("{route}?instance=missing"),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(error["reason"], "imap_account_not_connected");
+        }
+        assert_eq!(
+            request(&app, "DELETE", "/imap", Value::Null).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request(&app, "GET", "/imap/mailboxes", Value::Null).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            cm.lock()
+                .await
+                .get_credentials_instance("imap", Some(instance))
+                .await
+                .unwrap()
+                .unwrap()["username"],
+            "work@example.com"
+        );
+        let named_path = format!("/imap/instances/{instance}");
+        assert_eq!(
+            request(&app, "DELETE", &named_path, Value::Null).await.0,
+            StatusCode::OK
+        );
+        let (_, listed) = request(&app, "GET", "/imap/instances", Value::Null).await;
+        assert_eq!(listed["instances"], json!([]));
+
+        assert_eq!(
+            request(&app, "POST", "/imap/accounts", work).await,
+            (StatusCode::OK, saved.clone())
+        );
+        assert_eq!(
+            request(&app, "GET", "/imap/mailboxes", Value::Null).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut stored = screenpipe_connect::connections::load_store(dir.path());
+        stored.get_mut(&format!("imap:{instance}")).unwrap().enabled = false;
+        screenpipe_connect::connections::save_store(dir.path(), &stored).unwrap();
+        assert_eq!(
+            request(
+                &app,
+                "GET",
+                &format!("/imap/mailboxes?instance={instance}"),
+                Value::Null,
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
     async fn connections_lists_ics_calendar_when_feed_enabled() {
         let dir = TempDir::new().unwrap();
         write_ics_store(
@@ -4277,6 +4700,63 @@ mod tests {
     }
 
     #[test]
+    fn google_calendar_reference_reminder_keeps_reference_but_excludes_automatic_meetings() {
+        let raw = json!({
+            "id": "prep", "summary": "Prepare for the later call",
+            "start": {"dateTime": "2026-10-08T16:15:00-07:00"},
+            "end": {"dateTime": "2026-10-08T16:25:00-07:00"},
+            "transparency": "transparent", "attendees": [],
+            "description": "Review notes for https://meet.google.com/abc-defg-hij"
+        });
+        assert!(google_calendar_event_is_available(&raw));
+        let event = google_calendar_event_json(&raw, "Personal");
+        assert_eq!(event["excludeFromMeetingDetection"], true);
+        assert_eq!(event["meetingUrl"], "https://meet.google.com/abc-defg-hij");
+        assert_eq!(event["start"], raw["start"]["dateTime"]);
+        assert_eq!(event["title"], raw["summary"]);
+    }
+
+    #[test]
+    fn google_calendar_reference_reminder_policy_preserves_real_meeting_links() {
+        let reference = json!({
+            "transparency": "transparent",
+            "description": "https://meet.google.com/abc-defg-hij"
+        });
+        for (key, value) in [
+            ("transparency", json!("opaque")),
+            ("transparency", Value::Null),
+            ("attendees", json!([{"email": "guest@example.test"}])),
+            ("hangoutLink", json!("https://meet.google.com/abc-defg-hij")),
+            (
+                "conferenceData",
+                json!({"entryPoints": [{"entryPointType": "video", "uri": "https://meet.google.com/abc-defg-hij"}]}),
+            ),
+            ("location", json!("https://meet.google.com/abc-defg-hij")),
+        ] {
+            let mut raw = reference.clone();
+            raw[key] = value;
+            assert!(!google_calendar_event_is_reference_reminder(&raw), "{key}");
+            assert_eq!(
+                google_calendar_meeting_url(&raw).as_deref(),
+                Some("https://meet.google.com/abc-defg-hij")
+            );
+        }
+        // Provider representations can include the owner or a room resource.
+        for attendees in [
+            json!([]),
+            json!([{"self": true}]),
+            json!([{"resource": true}]),
+        ] {
+            let mut raw = reference.clone();
+            raw["attendees"] = attendees;
+            assert!(google_calendar_event_is_reference_reminder(&raw));
+        }
+        assert!(!google_calendar_event_is_reference_reminder(&json!({
+            "transparency": "transparent", "description": "https://docs.google.com/document/test"
+        })));
+    }
+
+    #[test]
     fn google_calendar_meeting_url_prefers_conference_video() {
         let item = json!({
             "location": "Board room",
@@ -4397,6 +4877,192 @@ mod tests {
         assert!(gcal_fetch_pages(client.get(server.uri()), "Work")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn google_calendar_account_auth_failure_keeps_healthy_account_events() {
+        use wiremock::{
+            matchers::{header, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        let pool = sqlx::SqlitePool::connect(":memory:").await.unwrap();
+        let store = Arc::new(SecretStore::new(pool, None).await.unwrap());
+        for account in ["bad", "healthy"] {
+            store
+                .set_json(
+                    &format!("oauth:google-calendar:{account}"),
+                    &json!({
+                        "access_token":account, "expires_at":chrono::Utc::now().timestamp() + 3600
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        Mock::given(header("authorization", "Bearer bad"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(header("authorization", "Bearer healthy"))
+            .and(path("/users/me/calendarList"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items":[{"id":"work", "primary":true, "accessRole":"owner"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/calendars/work/events"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{"id":"new"}]})))
+            .mount(&server)
+            .await;
+        let snapshots = gcal_account_snapshots(
+            &reqwest::Client::new(),
+            &GoogleCalendarEventsQuery {
+                hours_back: Some(1),
+                hours_ahead: Some(2),
+                instance: None,
+                require_complete: false,
+                account_snapshots: true,
+            },
+            &Some(store),
+            &format!("{}/", server.uri()),
+        )
+        .await;
+        assert_eq!(snapshots.len(), 2);
+        let bad = snapshots
+            .iter()
+            .find(|s| s.instance.as_deref() == Some("bad"))
+            .unwrap();
+        assert!(bad.events.is_none());
+        assert!(bad.error.as_ref().unwrap().contains("401"));
+        let healthy = snapshots
+            .iter()
+            .find(|s| s.instance.as_deref() == Some("healthy"))
+            .unwrap();
+        assert_eq!(healthy.events.as_ref().unwrap()[0]["id"], "new");
+    }
+
+    #[test]
+    fn google_calendar_merge_keeps_calendar_ids_and_recurring_occurrences_distinct() {
+        let events = merge_gcal_events(vec![vec![
+            json!({"id":"one", "iCalUID":"invite", "start":"2026-10-02T18:00:00Z"}),
+            json!({"id":"shared:one", "iCalUID":"invite", "start":"2026-10-02T11:00:00-07:00"}),
+            json!({"id":"shared:two", "iCalUID":"invite", "start":"2026-10-03T18:00:00Z"}),
+            json!({"id":"other:one", "iCalUID":"different", "start":"2026-10-02T18:00:00Z"}),
+        ]]);
+        assert_eq!(events.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn google_calendar_fetches_paginated_calendar_list_and_secondary_events() {
+        use wiremock::{
+            matchers::{path, query_param},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        Mock::given(path("/users/me/calendarList"))
+            .and(query_param("pageToken", "second"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{"id":"secondary@example.com", "hidden":false, "accessRole":"owner"}]
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/users/me/calendarList"))
+            .and(query_param("showHidden", "false"))
+            .and(query_param("minAccessRole", "owner"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{"id":"primary-id", "primary":true, "accessRole":"owner"}],
+                "nextPageToken":"second"
+            })))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/calendars/primary-id/events"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[]})))
+            .mount(&server)
+            .await;
+        Mock::given(path("/calendars/secondary@example.com/events"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{
+                "id":"secondary", "start":{"dateTime":"2026-10-02T18:00:00Z"},
+                "end":{"dateTime":"2026-10-02T18:30:00Z"}, "hangoutLink":"https://meet.google.com/abc-defg-hij"
+            }]}))).mount(&server).await;
+        let events = gcal_fetch_all_calendars(
+            &reqwest::Client::new(),
+            &format!("{}/", server.uri()),
+            "test-token",
+            "Work",
+            1,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["id"], "secondary@example.com:secondary");
+        assert_eq!(events[0]["calendarName"], "Work / secondary@example.com");
+        assert_eq!(
+            events[0]["meetingUrl"],
+            "https://meet.google.com/abc-defg-hij"
+        );
+        Mock::given(path("/calendars/secondary@example.com/events"))
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let error = gcal_fetch_all_calendars(
+            &reqwest::Client::new(),
+            &format!("{}/", server.uri()),
+            "test-token",
+            "Work",
+            1,
+            2,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("503"), "{error}");
+        assert!(error.contains("calendar_events"), "{error}");
+        assert!(!error.contains("secondary@example.com"));
+    }
+
+    #[tokio::test]
+    async fn google_calendar_excludes_shared_hidden_and_deleted_calendars_before_fetching_events() {
+        use wiremock::{
+            matchers::{path, query_param},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        Mock::given(path("/users/me/calendarList"))
+            .and(query_param("minAccessRole", "owner"))
+            .and(query_param("showHidden", "false"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [
+                    {"id":"coworker", "accessRole":"reader"},
+                    {"id":"editable-shared", "accessRole":"writer"},
+                    {"id":"limited-writer", "accessRole":"writerWithoutPrivateAccess"},
+                    {"id":"availability", "accessRole":"freeBusyReader"},
+                    {"id":"hidden-owned", "accessRole":"owner", "hidden":true},
+                    {"id":"deleted-owned", "accessRole":"owner", "deleted":true},
+                    {"id":"unknown-owner"}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // No event endpoints are mocked: querying any excluded calendar would
+        // fail the snapshot instead of returning a successful empty refresh.
+        let events = gcal_fetch_all_calendars(
+            &reqwest::Client::new(),
+            &format!("{}/", server.uri()),
+            "test-token",
+            "Work",
+            1,
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]
@@ -4521,6 +5187,64 @@ mod tests {
     }
 
     // -- resolve_auth -------------------------------------------------------
+
+    #[test]
+    fn test_trello_proxy_auth_uses_both_credentials_in_header() {
+        use screenpipe_connect::connections::{trello::Trello, Integration};
+        let config = Trello
+            .proxy_config()
+            .expect("Trello must support proxy reads");
+        assert_eq!(config.base_url, "https://api.trello.com");
+        let creds = json!({"api_key": "test-key", "api_token": "test-token"});
+        match resolve_auth(&config.auth, creds.as_object(), None, None) {
+            ResolvedAuth::Header(name, value) => {
+                assert_eq!(name, "Authorization");
+                assert_eq!(
+                    value,
+                    "OAuth oauth_consumer_key=\"test-key\", oauth_token=\"test-token\""
+                );
+            }
+            _ => panic!("expected Trello OAuth header"),
+        }
+    }
+
+    #[test]
+    fn test_trello_proxy_auth_rejects_missing_empty_or_invalid_credentials() {
+        use screenpipe_connect::connections::{trello::Trello, Integration};
+        let config = Trello.proxy_config().unwrap();
+        assert!(matches!(
+            resolve_auth(&config.auth, None, None, None),
+            ResolvedAuth::None
+        ));
+        for creds in [
+            json!({}),
+            json!({"api_key": "key"}),
+            json!({"api_token": "token"}),
+            json!({"api_key": "", "api_token": "token"}),
+            json!({"api_key": "key", "api_token": ""}),
+            json!({"api_key": null, "api_token": "token"}),
+            json!({"api_key": "key", "api_token": 42}),
+        ] {
+            assert!(matches!(
+                resolve_auth(&config.auth, creds.as_object(), None, None),
+                ResolvedAuth::None
+            ));
+        }
+    }
+
+    #[test]
+    fn test_trello_proxy_auth_encodes_header_values() {
+        use screenpipe_connect::connections::{trello::Trello, Integration};
+        let config = Trello.proxy_config().unwrap();
+        let creds = json!({"api_key": "key\"\\\r\n", "api_token": "a b+/%~._-"});
+        match resolve_auth(&config.auth, creds.as_object(), None, None) {
+            ResolvedAuth::Header(_, value) => assert_eq!(
+                value,
+                "OAuth oauth_consumer_key=\"key%22%5C%0D%0A\", oauth_token=\"a%20b%2B%2F%25~._-\""
+            ),
+            _ => panic!("expected encoded Trello OAuth header"),
+        }
+    }
 
     #[test]
     fn test_resolve_auth_bearer_from_creds() {

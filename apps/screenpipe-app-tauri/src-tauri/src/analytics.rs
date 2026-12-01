@@ -8,12 +8,57 @@ use screenpipe_engine::telemetry_context::TelemetryContext;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use sysinfo::{System, SystemExt};
+use sysinfo::{ProcessExt, System, SystemExt};
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::interval;
 use tracing::instrument::WithSubscriber;
+
+static TELEMETRY_CONSENT: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_consent(enabled: bool) {
+    TELEMETRY_CONSENT.store(
+        enabled && !screenpipe_engine::analytics::telemetry_disabled_by_env(),
+        Ordering::SeqCst,
+    );
+}
+
+pub(crate) fn consent_enabled() -> bool {
+    TELEMETRY_CONSENT.load(Ordering::SeqCst)
+}
+
+// The webview plugin forwards non-event envelopes directly, bypassing
+// before_send. Gate the transport too so all reports follow live consent.
+struct SentryConsentTransport {
+    inner: Arc<dyn sentry::Transport>,
+    allowed: fn() -> bool,
+}
+
+impl sentry::Transport for SentryConsentTransport {
+    fn send_envelope(&self, envelope: sentry::Envelope) {
+        if (self.allowed)() {
+            self.inner.send_envelope(envelope);
+        }
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        self.inner.flush(timeout)
+    }
+
+    fn shutdown(&self, timeout: Duration) -> bool {
+        self.inner.shutdown(timeout)
+    }
+}
+
+pub(crate) fn sentry_transport(options: &sentry::ClientOptions) -> Arc<dyn sentry::Transport> {
+    use sentry::TransportFactory;
+    Arc::new(SentryConsentTransport {
+        inner: sentry::transports::DefaultTransportFactory.create_transport(options),
+        allowed: consent_enabled,
+    })
+}
 
 const EVENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -69,9 +114,11 @@ pub struct AnalyticsManager {
     client: Client,
     posthog_api_key: String,
     distinct_id: String,
+    machine_id: String,
+    clerk_id: Option<String>,
     email: String,
     interval: Duration,
-    enabled: Arc<Mutex<bool>>,
+    enabled: Arc<AtomicBool>,
     api_host: String,
     local_api_base_url: String,
     local_api_key: Option<String>,
@@ -136,7 +183,8 @@ fn smart_pii_settings(settings: &serde_json::Value) -> serde_json::Value {
 impl AnalyticsManager {
     pub fn new(
         posthog_api_key: String,
-        distinct_id: String,
+        machine_id: String,
+        clerk_id: Option<String>,
         email: String,
         interval_hours: u64,
         local_api_base_url: String,
@@ -144,13 +192,21 @@ impl AnalyticsManager {
         screenpipe_dir_path: PathBuf,
         analytics_enabled: bool,
     ) -> Self {
+        let normalized_clerk_id = clerk_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        let distinct_id = normalized_clerk_id
+            .clone()
+            .unwrap_or_else(|| machine_id.clone());
         Self {
             client: Client::new(),
             posthog_api_key,
             distinct_id,
+            machine_id,
+            clerk_id: normalized_clerk_id,
             email,
             interval: Duration::from_secs(interval_hours * 3600),
-            enabled: Arc::new(Mutex::new(analytics_enabled)),
+            enabled: Arc::new(AtomicBool::new(analytics_enabled)),
             api_host: "https://us.i.posthog.com".to_string(),
             local_api_base_url,
             local_api_key,
@@ -160,9 +216,21 @@ impl AnalyticsManager {
         }
     }
 
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        let debug =
+            cfg!(debug_assertions) || std::env::var("TAURI_ENV_DEBUG").is_ok_and(|v| v == "true");
+        self.enabled.store(
+            enabled && !debug && !screenpipe_engine::analytics::telemetry_disabled_by_env(),
+            Ordering::SeqCst,
+        );
+    }
+
     /// Fetch UTM attribution from the website by IP matching.
     /// Called once on first launch; result is cached for all subsequent events.
     pub async fn fetch_attribution(&self) {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return;
+        }
         // Only fetch if we haven't already
         if self.attribution.lock().await.is_some() {
             return;
@@ -220,20 +288,38 @@ impl AnalyticsManager {
         self.attribution.lock().await.clone()
     }
 
-    /// Send a $create_alias event so PostHog merges the email-based identity
-    /// (used by the website download endpoint) with this app's analytics UUID.
-    pub async fn send_alias(&self, alias: &str) {
-        if !*self.enabled.lock().await || alias.is_empty() {
+    /// Merge the anonymous machine analytics ID into the authenticated Clerk
+    /// person via `$identify` so desktop `app_started` events share the same
+    /// PostHog person as website downloads (`app_downloaded` / `download_selected`).
+    /// Never emits when signed out so `machine_id` stays anonymous until login.
+    pub async fn send_identify(&self) {
+        if !self.enabled.load(Ordering::SeqCst) {
             return;
         }
+        let Some(clerk_id) = self.clerk_id.as_deref() else {
+            return;
+        };
+        let mut set_props = serde_json::Map::new();
+        set_props.insert("clerk_id".to_string(), json!(clerk_id));
+        if !self.machine_id.is_empty() {
+            set_props.insert("machine_analytics_id".to_string(), json!(self.machine_id));
+        }
+        if !self.email.is_empty() {
+            set_props.insert("email".to_string(), json!(self.email));
+        }
+        let mut props = serde_json::Map::new();
+        props.insert("distinct_id".to_string(), json!(clerk_id));
+        props.insert("$lib".to_string(), json!("rust-reqwest"));
+        if !self.machine_id.is_empty() && self.machine_id != clerk_id {
+            props.insert("$anon_distinct_id".to_string(), json!(self.machine_id));
+        }
+        props.insert("$set".to_string(), serde_json::Value::Object(set_props));
+
         let url = format!("{}/capture/", self.api_host);
         let payload = json!({
             "api_key": self.posthog_api_key,
-            "event": "$create_alias",
-            "properties": {
-                "distinct_id": self.distinct_id,
-                "alias": alias,
-            },
+            "event": "$identify",
+            "properties": serde_json::Value::Object(props),
         });
         let _ = self.client.post(&url).json(&payload).send().await;
     }
@@ -261,7 +347,7 @@ impl AnalyticsManager {
         event: &str,
         properties: Option<serde_json::Value>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if !*self.enabled.lock().await {
+        if !self.enabled.load(Ordering::SeqCst) {
             return Ok(());
         }
 
@@ -273,6 +359,10 @@ impl AnalyticsManager {
             .get_or_try_init(|| tokio::task::spawn_blocking(HostInfo::collect))
             .await?;
 
+        if !self.enabled.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+
         let app_version = env!("CARGO_PKG_VERSION");
 
         let mut payload = json!({
@@ -280,6 +370,7 @@ impl AnalyticsManager {
             "event": event,
             "properties": {
                 "distinct_id": self.distinct_id,
+                "machine_analytics_id": self.machine_id,
                 "$lib": "rust-reqwest",
                 "$email": self.email,
                 "os_name": host.os_name,
@@ -409,7 +500,7 @@ impl AnalyticsManager {
 
         loop {
             interval.tick().await;
-            if *self.enabled.lock().await {
+            if self.enabled.load(Ordering::SeqCst) {
                 // Get health status
                 let health_status = match self.check_recording_health().await {
                     Ok(status) => status,
@@ -446,13 +537,76 @@ impl AnalyticsManager {
                     }
                 }
 
-                // Send periodic event with health data + feature config
                 if let Err(e) = self.send_event("app_still_running", Some(props)).await {
                     // Analytics transport is best-effort. Offline machines and
                     // transient PostHog outages must not become app errors.
                     warn!("failed to send periodic posthog event: {}", e);
                 }
             }
+        }
+    }
+
+    async fn report_recording_reliability(&self) {
+        use screenpipe_core::{raw_capture_ledger as ledger, raw_capture_metrics as metrics};
+        let mut previous = metrics::snapshot();
+        let mut since = std::time::Instant::now();
+        let mut process_info = System::new();
+        let mut process_sampled = false;
+        let period = Duration::from_secs(10 * 60);
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            timer.tick().await;
+            if !consent_enabled() || !self.enabled.load(Ordering::SeqCst) {
+                previous = metrics::snapshot();
+                since = std::time::Instant::now();
+                process_sampled = false;
+                continue;
+            }
+
+            let current = metrics::snapshot();
+            let measured_at = std::time::Instant::now();
+            let deltas: std::collections::BTreeMap<_, _> = current
+                .iter()
+                .map(|(&key, &value)| (key, value.saturating_sub(previous[key])))
+                .collect();
+            let ledger_active = ledger::is_enabled();
+            if ledger_active || deltas.values().any(|&value| value != 0) {
+                let backlog = tokio::task::spawn_blocking(ledger::backlog_sample)
+                    .await
+                    .ok()
+                    .flatten();
+                let process = sysinfo::get_current_pid().ok().and_then(|pid| {
+                    let refreshed = process_info.refresh_process(pid);
+                    refreshed
+                        .then(|| process_info.process(pid))
+                        .flatten()
+                        .map(|process| (process.memory(), process.cpu_usage()))
+                });
+                let props = json!({
+                    "window_ms": measured_at.duration_since(since).as_millis() as u64,
+                    "ledger_active": ledger_active,
+                    "counts_and_totals": deltas,
+                    "pending_packages": backlog.map(|(count, _, _)| count),
+                    "pending_bytes": backlog.map(|(_, bytes, _)| bytes),
+                    "oldest_pending_ms": backlog.and_then(|(_, _, age)| age),
+                    "process_rss_bytes": process.map(|(rss, _)| rss),
+                    "process_cpu_percent": process.filter(|_| process_sampled).map(|(_, cpu)| cpu),
+                });
+                process_sampled = process.is_some();
+                if !consent_enabled() || !self.enabled.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if let Err(error) = self
+                    .send_event("raw_capture_reliability_v1", Some(props))
+                    .await
+                {
+                    warn!("failed to send raw capture reliability metrics: {error}");
+                    continue;
+                }
+            }
+            previous = current;
+            since = measured_at;
         }
     }
 
@@ -635,6 +789,7 @@ impl AnalyticsManager {
 
 pub fn start_analytics(
     unique_id: String,
+    clerk_id: Option<String>,
     email: String,
     posthog_api_key: String,
     interval_hours: u64,
@@ -656,6 +811,7 @@ pub fn start_analytics(
     let analytics_manager = Arc::new(AnalyticsManager::new(
         posthog_api_key,
         unique_id,
+        clerk_id,
         email,
         interval_hours,
         local_api_base_url,
@@ -670,9 +826,7 @@ pub fn start_analytics(
         async move {
             // Respect the user's telemetry opt-out for network beacons too. The
             // `send_event` path already gates on `enabled`, but `fetch_attribution`
-            // and `send_alias` used to fire an outbound request to
-            // screenpipe.com regardless — so an opt-out user still leaked their
-            // IP + install-launch timing to the website every boot.
+            // and `send_identify` must not fire when opted out.
             if !should_enable_analytics {
                 return;
             }
@@ -680,13 +834,10 @@ pub fn start_analytics(
             // This must happen before app_started so the first event carries attribution
             analytics_manager.fetch_attribution().await;
 
-            // Link email identity (used by website) to analytics UUID (used by app)
-            // so PostHog can merge the person and build a real download→open funnel
-            if !analytics_manager.email.is_empty() {
-                analytics_manager
-                    .send_alias(&analytics_manager.email.clone())
-                    .await;
-            }
+            // If already signed in with Clerk, bridge anonymous machine_id -> clerk_id
+            // so PostHog merges pre-login desktop app_started with website downloads.
+            // Signed-out installs stay anonymous on machine_id until login.
+            analytics_manager.send_identify().await;
 
             // Include feature config in app_started event
             let feature_config = analytics_manager.read_feature_config();
@@ -709,12 +860,66 @@ pub fn start_analytics(
         }
     });
 
+    tokio::spawn({
+        let analytics_manager = analytics_manager.clone();
+        async move {
+            analytics_manager.report_recording_reliability().await;
+        }
+    });
+
     Ok(analytics_manager)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sentry_raw_envelopes_follow_live_consent_on_an_existing_client() {
+        static ALLOWED: AtomicBool = AtomicBool::new(false);
+        fn allowed() -> bool {
+            ALLOWED.load(Ordering::SeqCst)
+        }
+        #[derive(Default)]
+        struct Received(std::sync::Mutex<Vec<sentry::Envelope>>);
+        impl sentry::Transport for Received {
+            fn send_envelope(&self, envelope: sentry::Envelope) {
+                self.0.lock().unwrap().push(envelope);
+            }
+        }
+        let received = Arc::new(Received::default());
+        let transport = Arc::new(SentryConsentTransport {
+            inner: received.clone(),
+            allowed,
+        });
+        let client = sentry::Client::from(sentry::ClientOptions {
+            dsn: Some("https://fixture@example.invalid/1".parse().unwrap()),
+            transport: Some(Arc::new(
+                move |_options: &sentry::ClientOptions| -> Arc<dyn sentry::Transport> {
+                    transport.clone()
+                },
+            )),
+            ..Default::default()
+        });
+        // This is the raw plugin path: no event exists for before_send to filter.
+        let raw = || {
+            let envelope = sentry::Envelope::from_slice(
+                b"{}\n{\"type\":\"session\"}\n{\"attrs\":{\"release\":\"native-policy-qa\"}}\n",
+            )
+            .unwrap();
+            assert!(envelope.event().is_none());
+            assert_eq!(envelope.items().count(), 1);
+            envelope
+        };
+        client.send_envelope(raw());
+        assert!(received.0.lock().unwrap().is_empty());
+        ALLOWED.store(true, Ordering::SeqCst);
+        client.send_envelope(raw());
+        assert_eq!(received.0.lock().unwrap().len(), 1);
+        ALLOWED.store(false, Ordering::SeqCst);
+        client.send_envelope(raw());
+        assert_eq!(received.0.lock().unwrap().len(), 1);
+    }
 
     async fn analytics_server(
         status: axum::http::StatusCode,
@@ -752,6 +957,7 @@ mod tests {
         let mut manager = AnalyticsManager::new(
             "test-key".into(),
             "test-id".into(),
+            None,
             String::new(),
             6,
             "http://127.0.0.1:3030".into(),
@@ -775,6 +981,19 @@ mod tests {
             .unwrap();
 
         assert!(manager.host_info.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_policy_opt_out_stops_an_already_running_analytics_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, mut received, server) = analytics_server(axum::http::StatusCode::OK, None).await;
+        let manager = test_manager(dir.path(), url, true);
+        manager.send_event("before_policy", None).await.unwrap();
+        assert_eq!(received.recv().await.unwrap()["event"], "before_policy");
+        manager.set_enabled(false);
+        manager.send_event("after_policy", None).await.unwrap();
+        assert!(received.try_recv().is_err());
+        server.abort();
     }
 
     #[tokio::test]
@@ -1001,6 +1220,7 @@ mod tests {
         let manager = AnalyticsManager::new(
             "posthog-key".to_string(),
             "analytics-id".to_string(),
+            None,
             String::new(),
             1,
             "http://127.0.0.1:3030".to_string(),
@@ -1022,6 +1242,7 @@ mod tests {
         let manager = AnalyticsManager::new(
             "posthog-key".to_string(),
             "analytics-id".to_string(),
+            None,
             String::new(),
             1,
             "http://127.0.0.1:3030".to_string(),
@@ -1039,5 +1260,59 @@ mod tests {
         *manager.attribution.lock().await = Some(expected.clone());
 
         assert_eq!(manager.attribution_snapshot().await, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn signed_in_manager_identifies_clerk_id_from_machine_id_and_signed_out_stays_anonymous() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api_host, mut rx, server) =
+            analytics_server(axum::http::StatusCode::OK, None).await;
+
+        let signed_out = test_manager(dir.path(), api_host.clone(), true);
+        assert_eq!(signed_out.distinct_id, "test-id");
+        signed_out.send_identify().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "signed-out installs must not emit $identify before login"
+        );
+
+        let mut signed_in = AnalyticsManager::new(
+            "test-key".into(),
+            "machine-uuid-1".into(),
+            Some("user_clerk_1".into()),
+            "person@example.invalid".into(),
+            6,
+            "http://127.0.0.1:3030".into(),
+            None,
+            dir.path().to_path_buf(),
+            true,
+        );
+        signed_in.api_host = api_host;
+        signed_in.client = Client::builder().no_proxy().build().unwrap();
+        assert_eq!(signed_in.distinct_id, "user_clerk_1");
+
+        signed_in.send_identify().await;
+        let payload = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("identify request")
+            .expect("payload");
+        assert_eq!(payload["event"], "$identify");
+        assert_eq!(payload["properties"]["distinct_id"], "user_clerk_1");
+        assert_eq!(
+            payload["properties"]["$anon_distinct_id"],
+            "machine-uuid-1"
+        );
+        assert_eq!(
+            payload["properties"]["$set"]["email"],
+            "person@example.invalid"
+        );
+        assert_eq!(
+            payload["properties"]["$set"]["machine_analytics_id"],
+            "machine-uuid-1"
+        );
+
+        server.abort();
     }
 }

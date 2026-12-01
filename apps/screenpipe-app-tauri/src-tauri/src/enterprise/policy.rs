@@ -4,9 +4,9 @@
 
 //! Enterprise policy state shared between the frontend and Rust (tray, etc.).
 //!
-//! The frontend fetches the policy from the screenpipe API and pushes it here
-//! via the `set_enterprise_policy` Tauri command. The tray menu reads it when
-//! rebuilding to hide items the admin has disabled.
+//! The native authenticated policy owner updates this state independently of
+//! webview lifetime. Tray and window code read it to enforce organization policy.
+//! The Tauri setter remains available for compatibility.
 
 use once_cell::sync::Lazy;
 use std::collections::HashSet;
@@ -24,6 +24,30 @@ static RECORDING_AUTHORIZED: AtomicBool = AtomicBool::new(false);
 static IMMUTABLE_DEPLOYMENT_APP_UI_HIDDEN: Lazy<bool> =
     Lazy::new(|| env_hides_app_ui() || bundled_enterprise_config_hides_app_ui());
 static PERSISTED_APP_UI_HIDDEN: Lazy<bool> = Lazy::new(user_enterprise_config_hides_app_ui);
+static DEPLOYMENT_SIMPLIFIED_UI: Lazy<bool> = Lazy::new(|| {
+    std::env::var("SCREENPIPE_ENTERPRISE_UI_MODE").ok().as_deref() == Some("simplified")
+        || bundled_enterprise_config_path().as_deref().is_some_and(config_has_simplified_ui)
+});
+static PERSISTED_SIMPLIFIED_UI: Lazy<bool> = Lazy::new(|| config_has_simplified_ui(&user_enterprise_config_path()));
+
+fn resolve_simplified_ui(full_hidden: bool, deployment: bool, server: Option<bool>, persisted: bool) -> bool {
+    !full_hidden && resolve_app_ui_hidden(deployment, server, persisted)
+}
+
+fn config_has_simplified_ui(path: &Path) -> bool {
+    std::fs::read_to_string(path).ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .is_some_and(|json| json["ui_mode"].as_str() == Some("simplified"))
+}
+
+/// A separate policy from fully hidden deployments: retain the reminder and
+/// starring while all full-app entry points and local pipe runs stay disabled.
+pub fn is_simplified_ui() -> bool {
+    let server = SERVER_POLICY_RECEIVED.load(Ordering::SeqCst).then(|| {
+        HIDDEN_SECTIONS.read().map(|sections| sections.contains("simplified_ui")).unwrap_or(false)
+    });
+    resolve_simplified_ui(full_app_ui_hidden(), *DEPLOYMENT_SIMPLIFIED_UI, server, *PERSISTED_SIMPLIFIED_UI)
+}
 // Tray suppression is a SEPARATE axis from `is_app_ui_hidden()`.
 //
 // Hiding the app UI tears down windows and drops the dock icon but deliberately
@@ -42,13 +66,89 @@ static IMMUTABLE_DEPLOYMENT_TRAY_HIDDEN: Lazy<bool> =
 static PERSISTED_TRAY_HIDDEN: Lazy<bool> = Lazy::new(user_enterprise_config_hides_tray);
 static ENFORCE_AUTO_START: Lazy<AtomicBool> =
     Lazy::new(|| AtomicBool::new(read_persisted_enforce_auto_start()));
+// Missing policy preserves automatic setup, including managed hidden installs.
+static AUTO_CONNECT_AI_TOOLS: Lazy<AiToolPolicy> = Lazy::new(|| {
+    let initial_refresh_complete = !crate::app_mode::deployment_or_session_is_managed();
+    AiToolPolicy::new(
+        read_auto_connect_ai_tools_at(&user_enterprise_config_path()),
+        initial_refresh_complete,
+    )
+});
+
+/// A coherent installer snapshot. Revision preserves changes that happen
+/// between scans, including disable/re-enable back to the same value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AiToolSetupPolicy {
+    pub allowed: bool,
+    pub revision: u64,
+}
+
+pub(crate) struct AiToolPolicy {
+    state: Mutex<AiToolPolicyState>,
+}
+
+struct AiToolPolicyState {
+    enabled: bool,
+    initial_refresh_complete: bool,
+    revision: u64,
+    next_request: u64,
+    last_applied_request: u64,
+}
+
+impl AiToolPolicy {
+    pub(crate) fn new(enabled: bool, initial_refresh_complete: bool) -> Self {
+        Self {
+            state: Mutex::new(AiToolPolicyState {
+                enabled,
+                initial_refresh_complete,
+                revision: 0,
+                next_request: 0,
+                last_applied_request: 0,
+            }),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> AiToolSetupPolicy {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        AiToolSetupPolicy {
+            allowed: state.initial_refresh_complete && state.enabled,
+            revision: state.revision,
+        }
+    }
+
+    pub(crate) fn begin_refresh(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.next_request += 1;
+        state.next_request
+    }
+
+    /// An older in-flight response cannot reverse a more recent successful
+    /// fetch. Failed newer requests do not discard an older valid response.
+    pub(crate) fn update(&self, request: u64, enabled: bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if request < state.last_applied_request {
+            return false;
+        }
+        state.last_applied_request = request;
+        if state.enabled != enabled {
+            state.revision += 1;
+            state.enabled = enabled;
+        }
+        state.initial_refresh_complete = true;
+        true
+    }
+
+    fn finish_initial_refresh(&self) {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+            .initial_refresh_complete = true;
+    }
+}
 static POLICY_UPDATE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
-/// Per-stream sync policy. Established streams preserve their historical
-/// defaults, while richer semantic streams require an explicit opt-in. The
-/// frontend pulls the admin's choices from `GET /api/enterprise/policy`
-/// (`syncStreams` field) on
-/// the 5-min poll and pushes them in via `set_sync_streams`. The sync state
+/// Per-stream sync policy. Text/event streams and parsed app data default on;
+/// Activities, feedback, and screenshot pixels require explicit opt-in. The
+/// native watcher pulls the admin's choices from `GET /api/enterprise/policy`
+/// (`syncStreams` field) on its 5-minute poll and applies them here. The sync state
 /// machine in `enterprise_sync::run_one_sync` reads this on every tick.
 /// How many frame images (screenshots) may leave this device — the org's
 /// dashboard choice, never hardcoded. A MODE rather than a bool because some
@@ -123,6 +223,7 @@ pub struct SyncStreams {
     pub frames: bool,
     pub parsed: bool,
     pub activities: bool,
+    pub starred: bool,
     pub audio: bool,
     pub ui_events: bool,
     pub memories: bool,
@@ -135,8 +236,9 @@ impl Default for SyncStreams {
     fn default() -> Self {
         Self {
             frames: true,
-            parsed: false,
+            parsed: true,
             activities: false,
+            starred: true,
             audio: true,
             ui_events: true,
             memories: true,
@@ -292,6 +394,86 @@ fn persist_enforce_auto_start(enabled: bool) {
     }
 }
 
+/// The control plane serializes select values as strings; accept JSON booleans
+/// too. Missing/null uses the enabled default; malformed values defer setup.
+pub(crate) fn auto_connect_ai_tools_value(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        Some(serde_json::Value::String(value)) => value == "true",
+        _ => false,
+    }
+}
+
+fn read_auto_connect_ai_tools_at(path: &Path) -> bool {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) => {
+            tracing::warn!("enterprise: AI-tool policy cache unreadable; deferring setup: {error}");
+            return false;
+        }
+    };
+    match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) {
+        Ok(json) => auto_connect_ai_tools_value(json.get("auto_connect_ai_tools")),
+        Err(error) => {
+            tracing::warn!("enterprise: AI-tool policy cache invalid; deferring setup: {error}");
+            false
+        }
+    }
+}
+
+fn persist_auto_connect_ai_tools_at(path: &Path, enabled: bool) -> Result<bool, String> {
+    crate::enterprise_config_file::update(path, |object| {
+        object.insert(
+            "auto_connect_ai_tools".to_string(),
+            serde_json::Value::Bool(enabled),
+        );
+        Ok(())
+    })
+}
+
+/// Independent of UI visibility. Read on each background AI-tool scan so live
+/// policy changes take effect without launching a webview or restarting.
+pub(crate) fn ai_tool_setup_policy() -> AiToolSetupPolicy {
+    AUTO_CONNECT_AI_TOOLS.snapshot()
+}
+
+/// A fresh Enterprise install must observe its first policy response before
+/// auto-installing anything. On an unavailable response, use the cached decision
+/// (or the enabled default when no cache exists) until the next refresh.
+pub(crate) fn finish_initial_ai_tool_policy_refresh() {
+    AUTO_CONNECT_AI_TOOLS.finish_initial_refresh();
+}
+
+/// The authenticated native policy fetch owns this setting, independently of
+/// recording, enrollment, UI lifetime, and slow recorder reconfiguration.
+pub(crate) fn begin_ai_tool_policy_refresh() -> impl FnOnce(bool) + Send {
+    let request = AUTO_CONNECT_AI_TOOLS.begin_refresh();
+    move |enabled| {
+        if let Err(error) = apply_ai_tool_policy_at(
+            &AUTO_CONNECT_AI_TOOLS, request, enabled, &user_enterprise_config_path(),
+        ) {
+            tracing::warn!("enterprise: failed to cache AI-tool policy: {error}");
+        }
+    }
+}
+
+fn apply_ai_tool_policy_at(
+    policy: &AiToolPolicy,
+    request: u64,
+    enabled: bool,
+    path: &Path,
+) -> Result<bool, String> {
+    let _update_guard = POLICY_UPDATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !policy.update(request, enabled) {
+        return Ok(false);
+    }
+    persist_auto_connect_ai_tools_at(path, enabled)
+}
+
 fn enterprise_config_hides_app_ui(path: &std::path::Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return false;
@@ -402,7 +584,7 @@ fn resolve_tray_hidden(
     immutable_deployment_hidden || server_policy_hidden.unwrap_or(persisted_hidden)
 }
 
-/// Called by the frontend after fetching the enterprise policy.
+/// Called by the native policy owner after authenticating enterprise policy.
 #[tauri::command]
 #[specta::specta]
 pub fn set_enterprise_policy(hidden_sections: Vec<String>, enforce_auto_start: bool) {
@@ -447,8 +629,9 @@ pub fn set_enterprise_policy(hidden_sections: Vec<String>, enforce_auto_start: b
 
 /// Update the process-local Enterprise recording grant. This is intentionally
 /// not a Tauri command: webview callers must pass through the native
-/// control-plane verification in `enterprise_recording_access`.
-pub(crate) fn update_recording_authorized(authorized: bool) {
+/// control-plane verification in `enterprise_recording_access`. Returns true
+/// only for a transition, so concurrent grants cannot each resume capture.
+pub(crate) fn update_recording_authorized(authorized: bool) -> bool {
     let previous = RECORDING_AUTHORIZED.swap(authorized, Ordering::SeqCst);
     if previous != authorized {
         tracing::info!(
@@ -456,6 +639,7 @@ pub(crate) fn update_recording_authorized(authorized: bool) {
             if authorized { "granted" } else { "revoked" }
         );
     }
+    previous != authorized
 }
 
 /// Current process-local Enterprise recording grant.
@@ -466,7 +650,7 @@ pub fn recording_authorized() -> bool {
 /// Current startup enrollment policy. The first read restores the last
 /// successfully persisted server decision so enforcement survives an offline
 /// restart. Only an explicit cached boolean `true` enables it.
-#[cfg(any(test, feature = "enterprise-build"))]
+#[cfg(any(test, feature = "enterprise-support"))]
 pub fn enforce_auto_start() -> bool {
     ENFORCE_AUTO_START.load(Ordering::SeqCst)
 }
@@ -494,10 +678,11 @@ pub fn set_sync_streams(
         .read()
         .map(|guard| guard.activities)
         .unwrap_or(false);
-    let next = SyncStreams {
+    let mut next = SyncStreams {
         frames,
         parsed,
         activities,
+        starred: SyncStreams::default().starred,
         audio,
         ui_events,
         memories,
@@ -506,6 +691,7 @@ pub fn set_sync_streams(
         frame_images,
     };
     if let Ok(mut guard) = SYNC_STREAMS.write() {
+        next.starred = guard.starred;
         if *guard != next {
             tracing::info!(
                 "enterprise: sync streams updated frames={} parsed={} activities={} audio={} ui={} memories={} snapshots={} feedback={} frame_images={}",
@@ -535,15 +721,21 @@ pub fn set_activity_sync_enabled(activities: bool) {
     }
 }
 
+#[cfg(any(test, feature = "enterprise-support"))]
+pub fn set_starred_sync_enabled(starred: bool) {
+    if let Ok(mut guard) = SYNC_STREAMS.write() {
+        guard.starred = starred;
+    }
+}
+
 /// Snapshot of the current per-stream sync policy. Read by the sync state
 /// machine on every tick. Returns the per-stream defaults if the lock is
 /// poisoned; the ingest endpoint still enforces policy server-side.
 //
 // Available under `enterprise-build` (the sync state machine in
 // enterprise_sync::run_one_sync reads it on every tick) and under `test`.
-// Consumer builds never reach the sync path, so it stays gated out there to
-// avoid an unused-function warning.
-#[cfg(any(test, feature = "enterprise-build"))]
+// Builds without managed capabilities never reach the sync path.
+#[cfg(any(test, feature = "enterprise-support"))]
 pub fn current_sync_streams() -> SyncStreams {
     SYNC_STREAMS.read().map(|guard| *guard).unwrap_or_default()
 }
@@ -562,6 +754,10 @@ pub fn is_tray_item_hidden(section_id: &str) -> bool {
 /// This intentionally does not hide permission recovery: macOS may still need
 /// to show the raw system permission flow even for a managed background pilot.
 pub fn is_app_ui_hidden() -> bool {
+    full_app_ui_hidden() || is_simplified_ui()
+}
+
+fn full_app_ui_hidden() -> bool {
     let server_policy_hidden = SERVER_POLICY_RECEIVED.load(Ordering::SeqCst).then(|| {
         HIDDEN_SECTIONS
             .read()
@@ -599,7 +795,7 @@ pub fn is_tray_hidden() -> bool {
     )
 }
 
-/// Serializes any test that mutates `SYNC_STREAMS`. Cargo runs tests in
+/// Serializes tests that read or mutate `SYNC_STREAMS`. Cargo runs tests in
 /// parallel within a binary by default, and the static here is shared with the
 /// `enterprise_sync::run_one_sync` test mod — two tests racing on a global
 /// will flake. Acquire this guard for the full duration of the test, including
@@ -616,6 +812,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ai_tool_policy_waits_for_first_refresh_and_preserves_offline_decisions() {
+        let enabled_default = AiToolPolicy::new(true, false);
+        assert!(
+            !enabled_default.snapshot().allowed,
+            "do not race the first server disable"
+        );
+        enabled_default.update(enabled_default.begin_refresh(), false);
+        assert!(!enabled_default.snapshot().allowed);
+        enabled_default.update(enabled_default.begin_refresh(), true);
+        assert!(enabled_default.snapshot().allowed);
+
+        for cached in [true, false] {
+            let offline = AiToolPolicy::new(cached, false);
+            assert!(!offline.snapshot().allowed);
+            offline.finish_initial_refresh();
+            assert_eq!(offline.snapshot().allowed, cached);
+        }
+        assert!(
+            AiToolPolicy::new(true, true).snapshot().allowed,
+            "consumer setup is immediate"
+        );
+    }
+
+    #[test]
+    fn ai_tool_policy_tracks_brief_transitions_and_rejects_stale_responses() {
+        let policy = AiToolPolicy::new(true, true);
+        let before = policy.snapshot();
+        let old = policy.begin_refresh();
+        let new = policy.begin_refresh();
+        assert!(policy.update(new, false));
+        assert!(!policy.update(old, true));
+        assert!(!policy.snapshot().allowed);
+        assert!(policy.update(policy.begin_refresh(), true));
+        assert!(policy.snapshot().allowed);
+        assert_ne!(policy.snapshot().revision, before.revision);
+        let unchanged = policy.snapshot();
+        assert!(policy.update(policy.begin_refresh(), true));
+        assert_eq!(policy.snapshot(), unchanged);
+        let valid = policy.begin_refresh();
+        let _failed = policy.begin_refresh();
+        assert!(
+            policy.update(valid, false),
+            "failed newer fetch must not lose valid policy"
+        );
+    }
+
+    #[test]
+    fn ai_tool_policy_stale_response_cannot_overwrite_cached_disable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enterprise.json");
+        let policy = AiToolPolicy::new(true, false);
+        let old = policy.begin_refresh();
+        let new = policy.begin_refresh();
+        assert!(apply_ai_tool_policy_at(&policy, new, false, &path).unwrap());
+        let disabled_cache = std::fs::read(&path).unwrap();
+        assert!(!apply_ai_tool_policy_at(&policy, old, true, &path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), disabled_cache);
+        assert!(!policy.snapshot().allowed);
+        assert!(!read_auto_connect_ai_tools_at(&path));
+
+        // A failed cache write still enforces the current server disable.
+        policy.update(policy.begin_refresh(), true);
+        assert!(
+            apply_ai_tool_policy_at(&policy, policy.begin_refresh(), false, dir.path()).is_err()
+        );
+        assert!(!policy.snapshot().allowed);
+    }
+
+    #[test]
+    fn ai_tool_policy_cache_errors_defer_setup_without_overwriting_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enterprise.json");
+        for raw in ["{broken", "null", "[]", "true"] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(!read_auto_connect_ai_tools_at(&path));
+            assert!(persist_auto_connect_ai_tools_at(&path, false).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+        assert!(
+            !read_auto_connect_ai_tools_at(dir.path()),
+            "unreadable is not missing"
+        );
+        for value in [
+            serde_json::json!(0),
+            serde_json::json!({}),
+            serde_json::json!("invalid"),
+        ] {
+            assert!(!auto_connect_ai_tools_value(Some(&value)));
+        }
+    }
+
+    #[test]
+    fn ai_tool_policy_cache_preserves_false_and_unrelated_deployment_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enterprise.json");
+        assert!(read_auto_connect_ai_tools_at(&path));
+        std::fs::write(&path, r#"{"hide_app":true,"license_key":"fixture"}"#).unwrap();
+        assert!(read_auto_connect_ai_tools_at(&path));
+        assert!(persist_auto_connect_ai_tools_at(&path, false).unwrap());
+        assert!(!read_auto_connect_ai_tools_at(&path));
+        assert!(!persist_auto_connect_ai_tools_at(&path, false).unwrap());
+        let cached: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cached["hide_app"], true);
+        assert_eq!(cached["license_key"], "fixture");
+        assert!(persist_auto_connect_ai_tools_at(&path, true).unwrap());
+        assert!(read_auto_connect_ai_tools_at(&path));
+    }
+
+    #[test]
     fn truthy_accepts_common_deployment_values() {
         for value in ["1", "true", "yes", "on", "hidden", "managed_background"] {
             assert!(truthy(value));
@@ -623,6 +929,29 @@ mod tests {
         for value in ["", "0", "false", "visible", "off"] {
             assert!(!truthy(value));
         }
+    }
+
+    #[test]
+    fn simplified_ui_policy_preserves_full_hidden_precedence_and_reverses_live() {
+        assert!(!resolve_simplified_ui(true, true, Some(true), true));
+        assert!(resolve_simplified_ui(false, false, None, true));
+        assert!(!resolve_simplified_ui(false, false, Some(false), true));
+        assert!(resolve_simplified_ui(false, false, Some(true), false));
+        assert!(resolve_simplified_ui(false, true, Some(false), false));
+    }
+
+    #[test]
+    fn simplified_deployment_is_distinct_from_fully_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enterprise.json");
+        for body in [r#"{}"#, r#"{"ui_mode":"hidden"}"#, "broken"] {
+            std::fs::write(&path, body).unwrap();
+            assert!(!config_has_simplified_ui(&path));
+        }
+        std::fs::write(&path, r#"{"ui_mode":"simplified"}"#).unwrap();
+        assert!(config_has_simplified_ui(&path));
+        assert!(!enterprise_config_hides_app_ui(&path));
+        assert!(!enterprise_config_hides_tray(&path));
     }
 
     #[test]
@@ -751,12 +1080,10 @@ mod tests {
     }
 
     #[test]
-    fn sync_streams_default_keeps_parsed_data_off() {
-        // Existing streams preserve deployed behavior; the new structured
-        // data class requires an explicit admin choice.
+    fn sync_streams_default_enables_parsed_data() {
         let s = SyncStreams::default();
         assert!(s.frames);
-        assert!(!s.parsed);
+        assert!(s.parsed);
         assert!(!s.activities);
         assert!(s.audio);
         assert!(s.ui_events);
@@ -798,6 +1125,8 @@ mod tests {
             "off".to_string(),
             "off".to_string(),
         );
+        assert!(!current_sync_streams().parsed);
+        *SYNC_STREAMS.write().unwrap() = SyncStreams::default();
     }
 }
 
