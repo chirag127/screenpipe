@@ -62,9 +62,9 @@ it("routes build through explicit schedule setup, then starts and tracks the age
   expect(state.enable).toHaveBeenCalledOnce();
   expect(screen.getByRole("switch", { name: "Automatic updates" })).toBeChecked();
   await act(async () => fireEvent.click(build));
-  expect(platform.startAnalysisJob).toHaveBeenCalledOnce();
-  expect(platform.getAnalysisJob).toHaveBeenCalledWith("workflow-discover:1");
-  expect(screen.getByText("Looking for workflows")).toBeVisible();
+  await waitFor(() => expect(platform.startAnalysisJob).toHaveBeenCalledOnce());
+  await waitFor(() => expect(platform.getAnalysisJob).toHaveBeenCalledWith("workflow-discover:1"));
+  expect(await screen.findByText("Looking for workflows")).toBeVisible();
 });
 
 it("allows cancelling setup and opening it again without enabling or starting work", async () => {
