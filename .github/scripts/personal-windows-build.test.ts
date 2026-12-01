@@ -48,6 +48,14 @@ test('Windows integration stages the pinned official NuGet runtime with checksum
   expect(step.run).not.toContain('releases/download');
 });
 
+test('debug-dev aligns the KNF build script with the release C++ runtime without disabling app assertions', () => {
+  const manifest = readFileSync(resolve(import.meta.dir, '../../apps/screenpipe-app-tauri/src-tauri/Cargo.toml'), 'utf8');
+  const section = (name: string) => manifest.split(`[${name}]`)[1]?.split(/\r?\n\[/)[0];
+  expect(section('profile.debug-dev.package.knf-rs-sys')).toMatch(/^debug-assertions\s*=\s*false\s*$/m);
+  expect(section('profile.debug-dev')).not.toMatch(/^debug-assertions\s*=\s*false/m);
+  expect(section('profile.debug-dev.build-override')).not.toMatch(/^debug-assertions\s*=\s*false/m);
+});
+
 test('workflow is manual fork-only, read-only, queued and never publishes releases', () => {
   const workflow = Bun.YAML.parse(readFileSync(resolve(import.meta.dir, '../workflows/personal-windows-build.yml'), 'utf8')) as any;
   expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch']);
