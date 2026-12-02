@@ -1,0 +1,84 @@
+# screenpipe — AI that knows everything you've seen, said, or heard
+# https://screenpipe.com
+name: Personal Windows build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: personal-windows-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'chirag127/screenpipe' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      SCREENPIPE_PERSONAL_LOCAL_BUILD: '1'
+      CI: 'true'
+      CARGO_INCREMENTAL: '0'
+      # whisper-rs-sys forwards CMAKE_* to CMake; embed MSVC debug info instead of sharing compiler PDBs.
+      CMAKE_POLICY_DEFAULT_CMP0141: 'NEW'
+      CMAKE_MSVC_DEBUG_INFORMATION_FORMAT: 'Embedded'
+      SCREENPIPE_NATIVE_CACHE_DIR: ${{ github.workspace }}/.personal-native-cache
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      OPENBLAS_PATH: ${{ github.workspace }}/apps/screenpipe-app-tauri/src-tauri/openblas
+      GGML_NATIVE: 'OFF'
+      GGML_AVX512: 'OFF'
+      GGML_AVX512_VBMI: 'OFF'
+      GGML_AVX512_VNNI: 'OFF'
+      GGML_AVX512_BF16: 'OFF'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: mozilla-actions/sccache-action@v0.0.9
+        with:
+          version: v0.16.0
+      - uses: actions/cache@v4
+        with:
+          path: .personal-native-cache
+          key: personal-native-windows-${{ hashFiles('apps/screenpipe-app-tauri/scripts/pre_build.js', 'apps/screenpipe-app-tauri/scripts/setup_openblas.js') }}
+      - uses: ./.github/actions/install-windows-frontend-dependencies
+      - name: Configure Windows prerequisites
+        run: |
+          ./.github/scripts/setup-ninja-windows.ps1
+          ./.github/scripts/setup-vulkan-windows.ps1 -Architecture x64 -InstallSdk
+          ./.github/scripts/personal-windows-prerequisites.ps1
+      - name: Validate build support
+        run: bun test .github/scripts/personal-windows-build.test.ts apps/screenpipe-app-tauri/scripts/native-build-queue.test.ts apps/screenpipe-app-tauri/scripts/native_dependency_cache.test.js
+      - name: Frontend tests
+        working-directory: apps/screenpipe-app-tauri
+        run: bun run test
+      - name: Native tests through supported queue
+        working-directory: apps/screenpipe-app-tauri
+        env:
+          # libsamplerate-sys expects the MSVC library under build/<profile>.
+          CMAKE_GENERATOR: 'Ninja Multi-Config'
+        run: bun run test:tauri
+      - name: Build personal debug-dev app through supported queue
+        working-directory: apps/screenpipe-app-tauri
+        env:
+          CMAKE_GENERATOR: 'Ninja Multi-Config'
+        run: bun run build:tauri:dev
+      - name: Stage runtime and source manifest
+        run: bun .github/scripts/personal-windows-artifact.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: personal-windows-x64-${{ github.sha }}
+          path: personal-windows-artifact/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

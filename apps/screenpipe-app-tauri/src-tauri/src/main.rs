@@ -271,6 +271,12 @@ fn get_env(name: &str) -> String {
     std::env::var(String::from(name)).unwrap_or(String::from(""))
 }
 
+/// Personal noncommercial source builds only; never a hosted entitlement.
+fn personal_local_build() -> bool {
+    !cfg!(feature = "enterprise-build")
+        && option_env!("SCREENPIPE_PERSONAL_LOCAL_BUILD") == Some("1")
+}
+
 /// Returns true when SCREENPIPE_SKIP_ONBOARDING is set to a truthy value
 /// ("1", "true", "yes" — case-insensitive). Escape hatch for corp VDI,
 /// headless containers, MDM-preseeded deploys, and any environment where

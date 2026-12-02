@@ -3,7 +3,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { createCipheriv, pbkdf2Sync } from "node:crypto";
 import { SCREENPIPE_API_SKILL_MD, SCREENPIPE_STARTER_SKILLS } from "../generated/screenpipe-skills";
 import { activeDescriptor, decryptMacDescriptor, decryptWindowsDescriptor, validateGateway, skillSpec, skillSpecs, reconcileSkill, reconcileSkills, appDataPath, GATEWAY_MAX_AGE_MS, runInstaller } from "../grokbot-installer.mjs";
@@ -128,9 +128,9 @@ describe("Grok Bot credential boundary", () => {
     }
   });
   it("uses platform app data roots and isolates a supplied fixture home", () => {
-    expect(appDataPath("/fixture", "darwin", {})).toBe("/fixture/Library/Application Support/Grok Bot");
-    expect(appDataPath("/fixture", "win32", {})).toBe("/fixture/AppData/Roaming/Grok Bot");
-    expect(appDataPath("/fixture", "linux", {})).toBe("/fixture/.config/Grok Bot");
+    expect(appDataPath("/fixture", "darwin", {})).toBe(join("/fixture", "Library", "Application Support", "Grok Bot"));
+    expect(appDataPath("/fixture", "win32", {})).toBe(join("/fixture", "AppData", "Roaming", "Grok Bot"));
+    expect(appDataPath("/fixture", "linux", {})).toBe(join("/fixture", ".config", "Grok Bot"));
   });
   it.each([0, 65536, "3030"])("rejects an invalid active port: %s", port => {
     expect(() => skillSpec({ ...input, port }, "Mac")).toThrow();

@@ -3231,15 +3231,6 @@ mod tests {
             (
                 RecordingStatus::Recording,
                 CaptureFailureSignals {
-                    vision_process_exhausted: true,
-                    ..CaptureFailureSignals::default()
-                },
-                false,
-                crate::overlay_health::MANUAL_SCREEN_CAPTURE_RECOVERY_DETAIL,
-            ),
-            (
-                RecordingStatus::Recording,
-                CaptureFailureSignals {
                     persistence: true,
                     ..CaptureFailureSignals::default()
                 },
@@ -3294,6 +3285,30 @@ mod tests {
             assert!(expected.len() <= 49, "tooltip detail must stay brief");
             assert!(!expected.contains('/'), "tooltip must never expose a path");
         }
+    }
+
+    #[test]
+    fn exhausted_screen_capture_preserves_manual_recovery_instruction() {
+        let detail = overlay_failure_detail(
+            RecordingStatus::Recording,
+            CaptureFailureSignals {
+                vision_process_exhausted: true,
+                ..CaptureFailureSignals::default()
+            },
+            false,
+        );
+        // This action-bearing detail is also the manual-reopen protocol key.
+        assert_eq!(detail, "quit and reopen screenpipe to restore screen capture");
+        assert_eq!(
+            detail,
+            crate::overlay_health::MANUAL_SCREEN_CAPTURE_RECOVERY_DETAIL
+        );
+        assert_eq!(overlay_failure_subsystem(detail), "screen");
+        assert!(!detail.contains('/'), "tooltip must never expose a path");
+        assert!(
+            !detail.contains('\\'),
+            "tooltip must never expose a Windows path"
+        );
     }
 
     /// #6126: the pill said "recording needs help" for everything, so routine

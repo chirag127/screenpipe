@@ -35,6 +35,8 @@ import {
 import { testAiPresetConnection } from "@/lib/utils/ai-preset-connection";
 import { geminiSelectionUpdate, isGeminiPreset, type AIProviderChoice } from "@/lib/utils/gemini-preset";
 import { CHATGPT_FALLBACK_MODELS } from "@/lib/utils/chatgpt-preset";
+import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
+import { initialPersonalLocalPreset, sapAicPresetDraft } from "@/lib/personal-local-preset";
 import { openBusinessUpgradeSurface } from "@/lib/upgrade-flow";
 import { Label } from "../ui/label";
 import { Input } from "../ui/input";
@@ -261,7 +263,7 @@ const AISection = ({
   const showUpsell = useModelUpsellGating(usage?.upgrade_eligible);
   const [settingsPreset, setSettingsPreset] = useState<
     Partial<AIPreset> | undefined
-  >(preset);
+  >(initialPersonalLocalPreset(preset, PERSONAL_LOCAL_BUILD));
   const [isLoading, setIsLoading] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
@@ -1304,6 +1306,19 @@ const AISection = ({
         </h1>
       </div>
 
+      {PERSONAL_LOCAL_BUILD && (
+        <div className="rounded-lg border p-3 space-y-2 text-sm">
+          <p className="font-medium">Personal local mode</p>
+          <p className="text-muted-foreground">Ollama runs on your device with no hosted inference charge. Hosted providers and SAP AIC may incur usage costs and require their usual authorization. A local proxy does not mean local inference.</p>
+          {!preset && (
+            <Button type="button" variant="outline" onClick={() => updateSettingsPreset(sapAicPresetDraft())}>
+              Configure SAP AIC proxy
+            </Button>
+          )}
+          <p className="text-muted-foreground">For SAP AIC, use Custom with your running sap-aic-openai-proxy base URL ending in /v1 and its configured proxy API key if required, not SAP session cookies. Refresh models, select a chat model exposed by that proxy, and test the connection before saving. No endpoint, credentials, or model are supplied automatically.</p>
+        </div>
+      )}
+
       <div className="w-full">
         <div className="flex flex-col gap-2">
           <Label htmlFor="aiUrl" className="min-w-[80px]">
@@ -1726,6 +1741,11 @@ const AISection = ({
           })()}
           {settingsPreset?.provider === "native-ollama" && (
             <div className="text-xs text-muted-foreground space-y-1">
+              <p>Start Ollama, install a model of your choice, then refresh the model list. No model is installed by creating a preset. Select an installed model and pass the connection test before saving.</p>
+              {!isLoadingModels && models.length === 0 && (
+                <p role="status">No local models found. Ollama may be unavailable or have no models installed. Check the connection diagnostics below.</p>
+              )}
+              <p>Select this preset in chat. Summaries and new tasks prefer the preset named pipes, then the default preset; configure that preset for local use too. Existing tasks may keep their own preset.</p>
               <p>
                 <span className="font-medium">Recommended:</span>{" "}
                 <code className="bg-secondary/50 px-1 rounded">qwen3.5:9b</code>{" "}

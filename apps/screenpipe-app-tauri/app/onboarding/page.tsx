@@ -38,6 +38,7 @@ import {
 import { readOnboardingCheckoutStatus } from "@/lib/onboarding-checkout-navigation";
 import { StartupAuthenticationContext } from "@/components/app-entitlement-gate";
 import { shouldRestoreOnboardingLogin } from "@/lib/onboarding-auth-restore";
+import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
 
 import { useWorkflowsRolloutEnabled } from "@/lib/workflows/rollout";
 import { FirstTaskChoice } from "@/components/workflows/first-task-choice";
@@ -339,7 +340,7 @@ export default function OnboardingPage() {
     window.sessionStorage.removeItem(TRIAL_ACTIVATION_CHECKOUT_STATE_KEY);
   }, [checkoutReturnStatus]);
   const [currentSlide, setCurrentSlide] = useState<SlideKey>(() =>
-    checkoutReturnStatus ? "plan" : "login",
+    !PERSONAL_LOCAL_BUILD && checkoutReturnStatus ? "plan" : "login",
   );
   const [isVisible, setIsVisible] = useState(true);
   const [isTransitioning, setIsTransitioning] = useState(false);
@@ -450,7 +451,7 @@ export default function OnboardingPage() {
   const wasTrialActivationEligible =
     needsOnboardingCheckout || checkoutReturnStatus !== null;
   const shouldShowPlanSelection =
-    !isManagedDeployment &&
+    !PERSONAL_LOCAL_BUILD && !isManagedDeployment &&
     (checkoutReturnStatus !== null ||
       (needsOnboardingCheckout &&
         trialActivationAssignmentResolved &&
@@ -512,7 +513,7 @@ export default function OnboardingPage() {
       // Hosted checkout temporarily replaces this webview's local document.
       // Its explicit complete/cancel return always resumes the plan controller,
       // even if a stale persisted step predates the outbound navigation.
-      if (checkoutReturnStatus && !isManagedDeployment) {
+      if (checkoutReturnStatus && !isManagedDeployment && !PERSONAL_LOCAL_BUILD) {
         if (
           returnsToTrialActivation &&
           checkoutReturnStatus === "cancelled"
@@ -567,6 +568,9 @@ export default function OnboardingPage() {
           // A saved step must not resume onto a slide that this device or its
           // managed policy is no longer eligible to see.
           const mappedSlide =
+            PERSONAL_LOCAL_BUILD && !isManagedDeployment && mapped === "plan"
+              ? "permissions"
+              :
             // Post-login steps assume native startup authentication succeeded.
             // If the session was lost between launches, restoring one of those
             // steps calls spawn_screenpipe while signed out and strands the user
@@ -921,7 +925,18 @@ export default function OnboardingPage() {
                 </div>
               )
             ) : (
-              <OnboardingLogin handleNextSlide={handleNextSlide} />
+              <>
+                <OnboardingLogin handleNextSlide={handleNextSlide} />
+                {PERSONAL_LOCAL_BUILD && isManagedDeploymentResolved && (
+                  <button
+                    type="button"
+                    onClick={handleNextSlide}
+                    className="mt-3 underline underline-offset-4 focus-visible:outline"
+                  >
+                    Continue locally without an account
+                  </button>
+                )}
+              </>
             ))}
           {currentSlide === "acquisition" && (
             <AcquisitionStep handleNextSlide={handleNextSlide} />

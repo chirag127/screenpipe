@@ -289,9 +289,14 @@ async fn identify_port_holder(port: u16) -> Option<String> {
     }
 }
 
-/// [`bind_listener`] with retry on `AddrInUse`. Only that error kind is
-/// retried — anything else (permission denied, bad address) fails fast on
-/// the first attempt.
+fn is_retryable_bind_error(error: &std::io::Error) -> bool {
+    // Winsock also reports an exclusively held address as WSAEACCES (10013).
+    error.kind() == std::io::ErrorKind::AddrInUse
+        || (cfg!(target_os = "windows") && error.raw_os_error() == Some(10013))
+}
+
+/// Retry address conflicts, including Winsock's exclusive-address denial.
+/// Other errors fail fast; a persistent denial retains its original error.
 async fn bind_listener_with_retry(
     addr: SocketAddr,
     attempts: u32,
@@ -306,7 +311,7 @@ async fn bind_listener_with_retry(
                 }
                 return Ok(listener);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < attempts => {
+            Err(e) if is_retryable_bind_error(&e) && attempt < attempts => {
                 if attempt == 1 || attempt % 4 == 0 {
                     warn!(
                         "port {} in use (attempt {}/{}), retrying in {:?} — \
@@ -1944,8 +1949,36 @@ mod tests {
         let err = bind_listener_with_retry(addr, 3, Duration::from_millis(10))
             .await
             .expect_err("bind must fail when a foreign process keeps the port");
+        #[cfg(target_os = "windows")]
+        assert!(
+            err.kind() == std::io::ErrorKind::AddrInUse || err.raw_os_error() == Some(10013),
+            "held Windows port must report an address conflict, got {err:?}"
+        );
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         drop(holder);
+    }
+
+    #[test]
+    fn bind_retry_classifies_only_address_conflicts() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(is_retryable_bind_error(&Error::from(ErrorKind::AddrInUse)));
+        assert_eq!(
+            is_retryable_bind_error(&Error::from_raw_os_error(10013)),
+            cfg!(target_os = "windows"),
+            "Winsock exclusive-address denial is retryable only on Windows"
+        );
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::InvalidInput,
+        ] {
+            assert!(
+                !is_retryable_bind_error(&Error::from(kind)),
+                "unrelated bind error must fail fast: {kind:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -7060,6 +7060,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn old_cursor_drains_every_page_without_waiting_for_normal_ticks() {
+        let _guard = crate::enterprise_policy::sync_streams_test_lock();
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/ingest"))

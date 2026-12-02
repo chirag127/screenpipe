@@ -1471,14 +1471,14 @@ pub async fn set_cloud_token(
     let restrict_paid_features = settings
         .as_ref()
         .map(|settings| settings.restricts_paid_local_features())
-        .unwrap_or(true);
+        .unwrap_or(!crate::personal_local_build());
     if let Some(settings) = settings.as_ref() {
         crate::recording::refresh_history_access_policy(&state.history_access, settings);
     } else {
         // Missing/corrupt settings are unattributed on consumer builds.
         state
             .history_access
-            .set_last_24_hours(!crate::app_mode::is_managed(&app));
+            .set_last_24_hours(!crate::app_mode::is_managed(&app) && !crate::personal_local_build());
     }
     let pipe_manager = {
         let server = state.server.lock().await;
@@ -3315,7 +3315,7 @@ pub async fn set_onboarding_step(app_handle: tauri::AppHandle, step: String) -> 
     })?;
     let _ = refresh_tray_menu(app_handle.clone()).await;
 
-    if !crate::should_skip_onboarding() && step == TRIAL_ACTIVATION_PAYWALL_STEP {
+    if !crate::personal_local_build() && !crate::should_skip_onboarding() && step == TRIAL_ACTIVATION_PAYWALL_STEP {
         let state = app_handle.state::<crate::recording::RecordingState>();
         crate::recording::stop_capture(state, app_handle.clone()).await?;
         let _ = app_handle.emit("trial-activation-state", "paywall");

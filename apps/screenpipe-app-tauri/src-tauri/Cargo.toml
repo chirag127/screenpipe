@@ -449,6 +449,11 @@ incremental = false
 opt-level = 2
 debug = false
 
+# knf-rs-sys selects its C++ runtime from its build script's debug_assertions.
+# Match whisper's release CRT and iterator ABI without disabling app assertions.
+[profile.debug-dev.package.knf-rs-sys]
+debug-assertions = false
+
 # Build scripts/proc macros are not part of the shipped app, so do not retain
 # their debuginfo either.
 [profile.debug-dev.build-override]

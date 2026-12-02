@@ -3,6 +3,13 @@
 import {afterEach, beforeEach, expect, it, vi} from "vitest";
 import {mkdtemp, writeFile, readFile, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
+vi.mock("node:child_process", async (importOriginal) => {
+ const actual = await importOriginal<typeof import("node:child_process")>();
+ return { ...actual, spawn: (binary: string, args: string[], options: any) => {
+   if (binary !== process.env.SCREENPIPE_VIDEO_CLI) throw new Error(`Unexpected renderer: ${binary}`);
+   return actual.spawn(process.execPath, [binary, ...args], options);
+ } };
+});
 import videoTool from "../../../../packages/workflows-ui/src/video-tool";
 let path: string, tools: Record<string, any>;
 const draft = {version:1,sourceHash:"abc",scenes:[{id:"section-0",title:"Read",narration:"Read the source.",includeImage:false}]};
@@ -11,7 +18,7 @@ beforeEach(async () => {
  await writeFile(`${path}/video-project.json`,JSON.stringify({draft,images:{}}));
  vi.stubEnv("SCREENPIPE_VIDEO_CLI",`${path}/renderer`);
 });
-afterEach(async () => {vi.unstubAllEnvs();await rm(path,{recursive:true,force:true});});
+afterEach(async () => {vi.restoreAllMocks();vi.unstubAllEnvs();await rm(path,{recursive:true,force:true});});
 async function renderer(body: string) {await writeFile(`${path}/renderer`, `#!/usr/bin/env node\n${body}`,{mode:0o700});}
 async function read() {await tools.read_video_sop.execute("read",{},undefined,undefined,{cwd:path});}
 function render(signal = new AbortController().signal, progress = vi.fn()) {return tools.render_video_sop.execute("render",{},signal,progress,{cwd:path});}

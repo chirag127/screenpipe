@@ -1879,7 +1879,6 @@ const SHARED_PI_EXTENSION_FILES: &[&str] = &[
     "chat-control.ts",
     "context-usage.ts",
     "context-pruning.ts",
-    "tinfoil.ts",
     "mcp-bridge.ts",
     "save-artifact.ts",
     "live-views.ts",
@@ -8461,6 +8460,10 @@ error: InstallFailed extracting tarball"#;
         let ext_dir = project.path().join(".pi").join("extensions");
         std::fs::create_dir_all(&ext_dir).unwrap();
         std::fs::write(ext_dir.join("workflow-memory.ts"), "legacy override").unwrap();
+        std::fs::write(ext_dir.join("tinfoil.ts"), "legacy transport").unwrap();
+        std::fs::create_dir_all(ext_dir.join("lib")).unwrap();
+        std::fs::write(ext_dir.join("lib/tinfoil-transport.ts"), "cached library").unwrap();
+        std::fs::write(ext_dir.join("user-extension.ts"), "user extension").unwrap();
         super::ensure_shared_pi_extensions(project_dir).expect("seed shared extensions");
         assert!(!ext_dir.join("workflow-memory.ts").exists());
         for file in super::SHARED_PI_EXTENSION_FILES {
@@ -8469,12 +8472,15 @@ error: InstallFailed extracting tarball"#;
                 "{file} must be seeded for every Pi harness, native and pi-acp"
             );
         }
-        let transport = std::fs::read_to_string(ext_dir.join("tinfoil.ts"))
-            .expect("read seeded Tinfoil extension");
-        assert!(!transport.contains("__SCREENPIPE_PI_PACKAGE_JSON__"));
-        assert!(transport.contains("package.json"));
-        assert!(ext_dir.join("lib/tinfoil-transport.ts").is_file());
-        assert!(ext_dir.join("lib/glm-protocol.ts").is_file());
+        assert!(!ext_dir.join("tinfoil.ts").exists());
+        assert_eq!(
+            std::fs::read_to_string(ext_dir.join("lib/tinfoil-transport.ts")).unwrap(),
+            "cached library"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ext_dir.join("user-extension.ts")).unwrap(),
+            "user extension"
+        );
         assert!(
             super::SHARED_PI_EXTENSION_FILES.contains(&"context-usage.ts"),
             "context-usage must stay in the shared set so pi-acp keeps the breakdown"

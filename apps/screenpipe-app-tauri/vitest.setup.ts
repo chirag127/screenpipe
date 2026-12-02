@@ -41,6 +41,15 @@ if (typeof window === "undefined") {
 }
 
 
+// Vitest 1 can copy Node's Web Storage globals over the jsdom window.
+const storageWindow = new JSDOM("", { url: "http://localhost" }).window;
+for (const name of ["localStorage", "sessionStorage"] as const) {
+  Object.defineProperty(globalThis, name, {
+    configurable: true,
+    value: storageWindow[name],
+  });
+}
+
 // jsdom has no media-query implementation. Default to the desktop viewport;
 // responsive behavior is exercised in browser tests or an explicit test mock.
 window.matchMedia ??= (query: string) => ({
