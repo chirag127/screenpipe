@@ -47,6 +47,15 @@ async function publishArtifact(source, destination, validate, artifactType) {
 	}
 }
 
+async function removeLockDirectory(lockDirectory) {
+	try {
+		// Locks are empty directories; avoid Bun's Windows recursive-rm EFAULT path.
+		await fs.rmdir(lockDirectory)
+	} catch (error) {
+		if (error?.code !== 'ENOENT') throw error
+	}
+}
+
 async function acquireLock(lockDirectory, cacheDirectory, validate) {
 	const startedAt = Date.now()
 	while (true) {
@@ -61,7 +70,7 @@ async function acquireLock(lockDirectory, cacheDirectory, validate) {
 
 		const lockStat = await fs.stat(lockDirectory).catch(() => null)
 		if (lockStat && Date.now() - lockStat.mtimeMs > LOCK_STALE_MS) {
-			await fs.rm(lockDirectory, { recursive: true, force: true })
+			await removeLockDirectory(lockDirectory)
 			continue
 		}
 		if (Date.now() - startedAt > LOCK_WAIT_MS) {
@@ -157,7 +166,7 @@ async function ensureCachedArtifact({
 				}
 			}
 		} finally {
-			await fs.rm(lockDirectory, { recursive: true, force: true })
+			await removeLockDirectory(lockDirectory)
 		}
 	}
 

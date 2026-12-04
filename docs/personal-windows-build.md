@@ -6,8 +6,18 @@ The fork-only **Personal Windows build** workflow is manually dispatched from
 GitHub Actions on `chirag127/screenpipe`. It only runs when that repository is
 public, using the standard `windows-2022` runner rather than paid larger runners
 or the upstream release builder. Enable Actions in the fork, review and push the
-integrated source, then select its branch in **Run workflow**. The coordinator
-owns pushing and dispatching; this workflow has not yet been run remotely.
+integrated source, then select its reviewed branch in **Run workflow**. The
+coordinator owns pushing and dispatching.
+
+Remote run [46688705277](https://github.com/chirag127/screenpipe/actions/runs/46688705277)
+succeeded at source `32423438e4fb2e6d4844495a68cac44324aa785e`.
+Run [46869092593](https://github.com/chirag127/screenpipe/actions/runs/46869092593)
+at the same source failed during native-test preparation, before Rust compilation:
+Bun 1.3.10 reported `EFAULT` while recursively removing the empty
+`.personal-native-cache/ffmpeg-windows-x64-ffmpeg-8.0.1-full_build-shared.lock`
+directory. That run skipped the app build and artifact upload; it produced no
+replacement runtime. The lock-cleanup fix needs a new run of the reviewed source,
+not a rerun of that older revision.
 
 `SCREENPIPE_PERSONAL_LOCAL_BUILD=1` is job-wide, so frontend tests, the frontend
 build invoked by Tauri, and native compilation see the same policy. Hosted
@@ -53,8 +63,9 @@ been configured. Human-only publication rules continue to apply.
 Standard public-repository runners avoid paid runner provisioning. Artifact and
 cache storage remain subject to GitHub account quotas; short retention limits
 storage but is not a guarantee against account-level charges. Review account
-storage/billing policy before dispatch. A cold native build may exceed runner
-disk or the 180-minute budget; the first remote run must establish feasibility.
+storage/billing policy before dispatch. The successful remote run demonstrated
+build feasibility for its revision; a cold build or a different revision may still
+exceed runner disk or the 180-minute budget.
 
 ## Local support validation (no native builds)
 
