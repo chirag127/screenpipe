@@ -109,6 +109,27 @@ pub fn default_ingest_url() -> String {
 /// Cursor file in app data dir.
 pub const CURSOR_FILENAME: &str = "enterprise_sync_cursor.json";
 
+/// Cursor file for opted-in personal cloud sync running on the unified uploader.
+pub const PERSONAL_CURSOR_FILENAME: &str = "data_sync_cursor.json";
+
+/// Key prefix for per-device personal cloud workspace credentials.
+pub const PERSONAL_DEVICE_KEY_PREFIX: &str = "PSW-";
+
+fn personal_sync_streams() -> crate::enterprise_policy::SyncStreams {
+    crate::enterprise_policy::SyncStreams {
+        frames: true,
+        parsed: true,
+        activities: false,
+        starred: false,
+        audio: true,
+        ui_events: true,
+        memories: true,
+        snapshots: true,
+        feedback: crate::enterprise_policy::FeedbackSyncMode::Off,
+        frame_images: crate::enterprise_policy::FrameImagesMode::Off,
+    }
+}
+
 // ─── Config ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -320,6 +341,47 @@ impl Cursor {
         }
     }
 
+    /// Enforce a hard consent floor on every stream cursor so local history
+    /// captured before opt-in is never uploaded for personal cloud workspaces.
+    /// Also clears any legacy `source_id` on non-`sp_device_v1_*` installs so
+    /// upgraded personal `data_sync_cursor.json` files cannot wedge on the
+    /// enterprise deferred-migration guard.
+    pub(crate) fn clamp_to_consent_floor(
+        &mut self,
+        floor: chrono::DateTime<chrono::Utc>,
+        stable_device_id: bool,
+    ) {
+        if !stable_device_id {
+            self.source_id = None;
+        }
+        let floor_str = floor.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let clamp = |ts: &mut Option<String>, offset: &mut u32| {
+            let before = ts
+                .as_deref()
+                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                .is_none_or(|v| v.with_timezone(&chrono::Utc) < floor);
+            if before {
+                *ts = Some(floor_str.clone());
+                *offset = 0;
+            }
+        };
+        clamp(&mut self.last_frame_ts, &mut self.boundary.frames);
+        clamp(&mut self.last_audio_ts, &mut self.boundary.audio);
+        clamp(&mut self.last_ui_ts, &mut self.boundary.ui);
+        clamp(&mut self.last_memory_ts, &mut self.boundary.memories);
+        clamp(&mut self.last_parsed_ts, &mut self.boundary.parsed);
+        self.boundary.account_enrolled_at = Some(floor_str);
+    }
+
+    /// Remove a persisted cursor file when personal cloud sync is disabled.
+    pub(crate) fn clear_file(path: &std::path::Path) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn reset_upload_source(&self, source_id: Option<String>) -> Self {
         Self {
             source_id,
@@ -332,10 +394,13 @@ impl Cursor {
     }
 
     fn first_upload_cutoff(&self) -> String {
-        self.boundary.account_enrolled_at.clone().unwrap_or_else(|| {
-            (chrono::Utc::now() - chrono::Duration::from_std(SAFE_BACKFILL).unwrap())
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        })
+        self.boundary
+            .account_enrolled_at
+            .clone()
+            .unwrap_or_else(|| {
+                (chrono::Utc::now() - chrono::Duration::from_std(SAFE_BACKFILL).unwrap())
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            })
     }
 
     /// Load cursor from disk. Returns default (empty) cursor on any error so a
@@ -854,6 +919,237 @@ pub(crate) fn http_error_detail(operation: &str, error: reqwest::Error) -> Strin
     detail
 }
 
+/// The two built-in origins serve the same Enterprise control plane. Match
+/// the complete URL so custom hosts, paths, ports and queries stay untouched.
+pub(crate) fn alternate_enterprise_endpoint(endpoint: &str, expected_path: &str) -> Option<String> {
+    let (path, other_origin) = if let Some(path) = endpoint.strip_prefix("https://screenpipe.com") {
+        (path, "https://screenpi.pe")
+    } else {
+        (
+            endpoint.strip_prefix("https://screenpi.pe")?,
+            "https://screenpipe.com",
+        )
+    };
+    (path == expected_path).then(|| format!("{other_origin}{path}"))
+}
+
+async fn send_enterprise_upload_request(
+    client: &reqwest::Client,
+    request: reqwest::RequestBuilder,
+    endpoint: &str,
+    expected_path: &str,
+    operation: &str,
+) -> Result<reqwest::Response, String> {
+    let alternate = alternate_enterprise_endpoint(endpoint, expected_path);
+    send_with_enterprise_transport_fallback(client, request, alternate.as_deref(), operation).await
+}
+
+async fn send_with_enterprise_transport_fallback(
+    client: &reqwest::Client,
+    request: reqwest::RequestBuilder,
+    alternate: Option<&str>,
+    operation: &str,
+) -> Result<reqwest::Response, String> {
+    let request = request
+        .build()
+        .map_err(|error| http_error_detail(operation, error))?;
+    let read_only = request.method() == reqwest::Method::GET;
+    let fallback = alternate.and_then(|endpoint| {
+        let mut fallback = request.try_clone()?;
+        *fallback.url_mut() = reqwest::Url::parse(endpoint).ok()?;
+        Some(fallback)
+    });
+    match client.execute(request).await {
+        Ok(response) => Ok(response),
+        Err(error) => {
+            // GET is read-only. A POST can use the alternate only when
+            // establishing the connection failed before any data was sent.
+            let fallback =
+                fallback.filter(|_| error.is_connect() || (read_only && error.is_request()));
+            let cause = http_error_detail(operation, error);
+            let Some(fallback) = fallback else {
+                return Err(cause);
+            };
+            warn!("enterprise sync: {cause}; trying alternate endpoint");
+            client.execute(fallback).await.map_err(|error| {
+                let alternate = http_error_detail("alternate Enterprise request", error);
+                format!("{cause}; {alternate}")
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod upload_transport_tests {
+    use super::*;
+    use wiremock::matchers::{body_string, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn disconnected_endpoint() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    #[test]
+    fn enterprise_upload_transport_stays_on_the_original_route_and_trusted_hosts() {
+        let route = "/api/enterprise/storage-binding/mode";
+        let primary = format!("https://screenpipe.com{route}");
+        let secondary = format!("https://screenpi.pe{route}");
+        assert_eq!(
+            alternate_enterprise_endpoint(&primary, route).as_deref(),
+            Some(secondary.as_str())
+        );
+        assert_eq!(
+            alternate_enterprise_endpoint(&secondary, route).as_deref(),
+            Some(primary.as_str())
+        );
+        assert!(alternate_enterprise_endpoint(&primary, "/api/enterprise/ingest").is_none());
+        for origin in [
+            "http://screenpipe.com",
+            "https://screenpipe.com.evil.example",
+            "https://screenpipe.com@customer.example",
+            "https://screenpipe.com:443",
+            "https://enterprise.customer.example",
+        ] {
+            assert!(alternate_enterprise_endpoint(&format!("{origin}{route}"), route).is_none());
+        }
+        assert!(alternate_enterprise_endpoint(&format!("{primary}?override=1"), route).is_none());
+    }
+
+    #[tokio::test]
+    async fn enterprise_upload_transport_recovers_mode_lookup_and_delivers_recording_batch() {
+        let alternate = MockServer::start().await;
+        let mode = "/api/enterprise/storage-binding/mode";
+        let registration = "/api/enterprise/device-sources";
+        let ingest = "/api/enterprise/ingest";
+        let payload = "{\"device_id\":\"fixture-source\"}\n";
+        Mock::given(method("GET"))
+            .and(path(mode))
+            .and(header("X-License-Key", "fixture-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("hosted_ingest"))
+            .expect(1)
+            .mount(&alternate)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(registration))
+            .and(header("X-License-Key", "fixture-key"))
+            .and(body_string(
+                "{\"device_id\":\"fixture-device\",\"source_id\":\"fixture-source\"}",
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&alternate)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(ingest))
+            .and(header("X-License-Key", "fixture-key"))
+            .and(header("X-Screenpipe-Stable-Device-Id", "fixture-device"))
+            .and(body_string(payload))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&alternate)
+            .await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let primary = disconnected_endpoint();
+        let resolved = send_with_enterprise_transport_fallback(
+            &http,
+            http.get(format!("{primary}{mode}"))
+                .header("X-License-Key", "fixture-key"),
+            Some(&format!("{}{mode}", alternate.uri())),
+            "resolve Enterprise upload mode",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.text().await.unwrap(), "hosted_ingest");
+        let registered = send_with_enterprise_transport_fallback(
+            &http,
+            http.post(format!("{primary}{registration}"))
+                .header("X-License-Key", "fixture-key")
+                .body("{\"device_id\":\"fixture-device\",\"source_id\":\"fixture-source\"}"),
+            Some(&format!("{}{registration}", alternate.uri())),
+            "register device source",
+        )
+        .await
+        .unwrap();
+        assert!(registered.status().is_success());
+        let receipt = send_with_enterprise_transport_fallback(
+            &http,
+            http.post(format!("{primary}{ingest}"))
+                .header("X-License-Key", "fixture-key")
+                .header("X-Screenpipe-Stable-Device-Id", "fixture-device")
+                .body(payload.as_bytes().to_vec()),
+            Some(&format!("{}{ingest}", alternate.uri())),
+            "upload telemetry",
+        )
+        .await
+        .unwrap();
+        assert!(receipt.status().is_success());
+        alternate.verify().await;
+    }
+
+    #[tokio::test]
+    async fn enterprise_upload_transport_does_not_replay_a_denial_or_ambiguous_post() {
+        let primary = MockServer::start().await;
+        let alternate = MockServer::start().await;
+        Mock::given(path("/mode"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&primary)
+            .await;
+        Mock::given(path("/ingest"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+            .mount(&primary)
+            .await;
+        Mock::given(path("/slow-mode"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+            .mount(&primary)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/slow-mode"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&alternate)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&alternate)
+            .await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = send_with_enterprise_transport_fallback(
+            &http,
+            http.get(format!("{}/mode", primary.uri())),
+            Some(&alternate.uri()),
+            "resolve Enterprise upload mode",
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+        let retried = send_with_enterprise_transport_fallback(
+            &http,
+            http.get(format!("{}/slow-mode", primary.uri()))
+                .timeout(Duration::from_millis(250)),
+            Some(&format!("{}/slow-mode", alternate.uri())),
+            "resolve Enterprise upload mode",
+        )
+        .await
+        .unwrap();
+        assert!(retried.status().is_success());
+        let error = send_with_enterprise_transport_fallback(
+            &http,
+            http.post(format!("{}/ingest", primary.uri()))
+                .timeout(Duration::from_millis(250))
+                .body("pending"),
+            Some(&alternate.uri()),
+            "upload telemetry",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(alternate.received_requests().await.unwrap().len(), 1);
+        alternate.verify().await;
+    }
+}
+
 /// Preserve the originating local recording failure before retention redacts URLs.
 pub(crate) fn local_api_http_error(operation: &str, error: reqwest::Error) -> EnterpriseSyncError {
     EnterpriseSyncError::LocalApi(http_error_detail(operation, error))
@@ -868,7 +1164,21 @@ pub async fn post_jsonl(
     license_key: &str,
     body: Vec<u8>,
 ) -> Result<(), EnterpriseSyncError> {
-    post_jsonl_with_identity(client, url, license_key, body, None, false, false).await
+    post_jsonl_with_identity(client, url, license_key, body, None, None, false, false).await
+}
+
+fn sanitize_ascii_header_value(raw: &str, max_len: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii() && (0x20..=0x7e).contains(&(*c as u32)))
+        .take(max_len)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 async fn post_jsonl_with_identity(
@@ -877,9 +1187,11 @@ async fn post_jsonl_with_identity(
     license_key: &str,
     body: Vec<u8>,
     stable_device_id: Option<&str>,
+    device_label: Option<&str>,
     backfill: bool,
     independent_images: bool,
 ) -> Result<(), EnterpriseSyncError> {
+    let safe_device_label = device_label.and_then(|label| sanitize_ascii_header_value(label, 96));
     // A single retained AX record can exceed the hosted HTTP body limit even
     // after splitting the page. Keep every byte and use the same ticketed
     // storage transport as full-quality screenshots. Cursor advancement still
@@ -898,7 +1210,11 @@ async fn post_jsonl_with_identity(
                 })?;
         // Preserve the identity contract used by inline ingest: manually
         // assigned IDs and safe deferred migrations have no stable header.
-        let mut identity_headers = vec![("x-license-key", license_key)];
+        let mut identity_headers = vec![
+            ("x-license-key", license_key),
+            ("x-screenpipe-version", env!("CARGO_PKG_VERSION")),
+            ("x-screenpipe-platform", std::env::consts::OS),
+        ];
         if let Some(stable) = stable_device_id {
             identity_headers.push(("x-screenpipe-stable-device-id", stable));
         }
@@ -912,6 +1228,11 @@ async fn post_jsonl_with_identity(
                     )
                 })?,
             );
+        }
+        if let Some(label) = safe_device_label.as_deref() {
+            if let Ok(header_val) = label.parse() {
+                headers.insert("x-screenpipe-device-label", header_val);
+            }
         }
         headers.insert("x-screenpipe-ingest-transfer", "1".parse().unwrap());
         if backfill {
@@ -940,7 +1261,9 @@ async fn post_jsonl_with_identity(
     let mut request = client
         .post(url)
         .header("X-License-Key", license_key)
-        .header("Content-Type", "application/x-ndjson");
+        .header("Content-Type", "application/x-ndjson")
+        .header("X-Screenpipe-Version", env!("CARGO_PKG_VERSION"))
+        .header("X-Screenpipe-Platform", std::env::consts::OS);
     if backfill {
         request = request.header("X-Screenpipe-Backfill", "1");
         if independent_images {
@@ -950,11 +1273,18 @@ async fn post_jsonl_with_identity(
     if let Some(device) = stable_device_id {
         request = request.header("X-Screenpipe-Stable-Device-Id", device);
     }
-    let resp = request
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| EnterpriseSyncError::Ingest(http_error_detail("upload telemetry", e)))?;
+    if let Some(label) = safe_device_label.as_deref() {
+        request = request.header("X-Screenpipe-Device-Label", label);
+    }
+    let resp = send_enterprise_upload_request(
+        client,
+        request.body(body),
+        url,
+        "/api/enterprise/ingest",
+        "upload telemetry",
+    )
+    .await
+    .map_err(EnterpriseSyncError::Ingest)?;
 
     let status = resp.status();
     if status.is_success() {
@@ -1094,13 +1424,20 @@ async fn prepare_upload_identity(
     let source_id = local.upload_source_id().await?;
     let base = control_plane_base(&cfg.ingest_url)
         .ok_or_else(|| EnterpriseSyncError::Configuration("invalid control plane URL".into()))?;
-    let response = http
-        .post(format!("{base}/api/enterprise/device-sources"))
+    let endpoint = format!("{base}/api/enterprise/device-sources");
+    let request = http
+        .post(&endpoint)
         .header("X-License-Key", &cfg.license_key)
-        .json(&serde_json::json!({"source_id": source_id, "device_id": cfg.device_id}))
-        .send()
-        .await
-        .map_err(|e| EnterpriseSyncError::Ingest(http_error_detail("register device source", e)))?;
+        .json(&serde_json::json!({"source_id": source_id, "device_id": cfg.device_id}));
+    let response = send_enterprise_upload_request(
+        http,
+        request,
+        &endpoint,
+        "/api/enterprise/device-sources",
+        "register device source",
+    )
+    .await
+    .map_err(EnterpriseSyncError::Ingest)?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(EnterpriseSyncError::IngestAuthRejected);
     }
@@ -1146,7 +1483,39 @@ async fn run_one_sync_inner(
     include_snapshot: bool,
     backfill: Option<&backfill::BackfillRequest>,
 ) -> Result<SyncTickReport, EnterpriseSyncError> {
-    match run_one_sync_page(cfg, cursor, local, http, include_snapshot, backfill).await {
+    let mut always = || true;
+    run_one_sync_inner_with_guard(
+        cfg,
+        cursor,
+        local,
+        http,
+        include_snapshot,
+        backfill,
+        &mut always,
+    )
+    .await
+}
+
+async fn run_one_sync_inner_with_guard(
+    cfg: &EnterpriseSyncConfig,
+    cursor: &mut Cursor,
+    local: &dyn LocalApiClient,
+    http: &reqwest::Client,
+    include_snapshot: bool,
+    backfill: Option<&backfill::BackfillRequest>,
+    should_continue: &mut (dyn FnMut() -> bool + Send),
+) -> Result<SyncTickReport, EnterpriseSyncError> {
+    match run_one_sync_page(
+        cfg,
+        cursor,
+        local,
+        http,
+        include_snapshot,
+        backfill,
+        should_continue,
+    )
+    .await
+    {
         Err(error) if error.is_read_refresh() => {
             debug!("enterprise sync: source changed during read; checkpoint retained for the next cycle");
             Ok(SyncTickReport {
@@ -1165,6 +1534,7 @@ async fn run_one_sync_page(
     http: &reqwest::Client,
     include_snapshot: bool,
     backfill: Option<&backfill::BackfillRequest>,
+    should_continue: &mut (dyn FnMut() -> bool + Send),
 ) -> Result<SyncTickReport, EnterpriseSyncError> {
     if let EnterpriseUploadMode::Blocked(reason) = &cfg.upload_mode {
         return Err(EnterpriseSyncError::Configuration(reason.clone()));
@@ -1254,7 +1624,11 @@ async fn run_one_sync_page(
     // API for its rows; the cursor for that kind stays put, so re-enabling
     // resumes from where the toggle-off happened (capped by SAFE_BACKFILL
     // anyway).
-    let mut streams = crate::enterprise_policy::current_sync_streams();
+    let mut streams = if cfg.license_key.starts_with(PERSONAL_DEVICE_KEY_PREFIX) {
+        personal_sync_streams()
+    } else {
+        crate::enterprise_policy::current_sync_streams()
+    };
     if let Some(request) = backfill {
         streams = request.restrict_streams(streams)?;
     }
@@ -1868,6 +2242,9 @@ async fn run_one_sync_page(
                         continue;
                     }
                     if let Some(request_body) = pieces.pop() {
+                        if !should_continue() {
+                            return Err(EnterpriseSyncError::IngestAuthRejected);
+                        }
                         if protected {
                             if let Some(export) = &export {
                                 drop(export.admit().await?);
@@ -1879,6 +2256,7 @@ async fn run_one_sync_page(
                             &cfg.license_key,
                             request_body,
                             cfg.stable_device_id.as_deref(),
+                            Some(&cfg.device_label),
                             backfill.is_some(),
                             independent_images,
                         )
@@ -2130,14 +2508,39 @@ pub async fn run_sync_burst(
     local: &dyn LocalApiClient,
     http: &reqwest::Client,
 ) -> Result<SyncBurstReport, EnterpriseSyncError> {
+    run_sync_burst_while(cfg, cursor, local, http, || true).await
+}
+
+/// Like [`run_sync_burst`], but re-checks `should_continue` before every page
+/// so personal cloud sync halts immediately on sign-out, account switch,
+/// opt-out, or transition into Enterprise managed mode.
+pub async fn run_sync_burst_while<F>(
+    cfg: &EnterpriseSyncConfig,
+    cursor: &mut Cursor,
+    local: &dyn LocalApiClient,
+    http: &reqwest::Client,
+    mut should_continue: F,
+) -> Result<SyncBurstReport, EnterpriseSyncError>
+where
+    F: FnMut() -> bool + Send,
+{
     let mut burst = SyncBurstReport::default();
     let mut include_snapshot = true;
 
     loop {
-        if crate::search_only::is_active() {
+        if crate::search_only::is_active() || !should_continue() {
             break;
         }
-        let page = run_one_sync_inner(cfg, cursor, local, http, include_snapshot, None).await?;
+        let page = run_one_sync_inner_with_guard(
+            cfg,
+            cursor,
+            local,
+            http,
+            include_snapshot,
+            None,
+            &mut should_continue,
+        )
+        .await?;
         include_snapshot = false;
         let more_pending = page.may_have_more();
         burst.total.add_assign(&page);
@@ -2597,22 +3000,10 @@ async fn fulfill_log_requests(
     http: &reqwest::Client,
     already_handled: Option<&str>,
 ) -> Option<String> {
-    // This worker owns a separate config from the recording sync loop. Resolve
-    // its policy before polling: the startup clone is Blocked, and later policy
-    // changes must also reach this worker while recording is unavailable.
-    if let Err(error) = cfg.resolve_support_mode().await {
-        debug!("log-requests: policy resolution failed: {error}");
-        return None;
-    }
-
-    // Only strict write-only storage disables remote support logs.
-    // Existing readable customer-storage orgs deliberately grant Screenpipe
-    // read access so cloud pipes and support workflows continue to work.
-    if matches!(
-        cfg.upload_mode,
-        EnterpriseUploadMode::DirectWriteOnly(_) | EnterpriseUploadMode::Blocked(_)
-    ) {
-        debug!("log-requests: disabled for write-only or unresolved mode");
+    // Local MDM restrictions apply even to a policy-aware server. The v1
+    // endpoint authenticates this device and checks hosted diagnostic access
+    // both when issuing the request and when accepting its bundle.
+    if !EnterpriseUploadMode::local_support_allowed(&cfg.ingest_url) {
         return None;
     }
 
@@ -2628,12 +3019,12 @@ async fn fulfill_log_requests(
     {
         Ok(r) => r,
         Err(e) => {
-            debug!("log-requests: poll failed: {e}");
+            warn!("log-requests: poll failed: {e}");
             return None;
         }
     };
     if !resp.status().is_success() {
-        debug!("log-requests: GET {} -> {}", url, resp.status());
+        warn!("log-requests: poll returned HTTP {}", resp.status());
         return None;
     }
     let pending: LogRequestsResponse = match resp.json().await {
@@ -2679,6 +3070,24 @@ async fn fulfill_log_requests(
     };
     if already_handled == Some(requested_at.as_str()) {
         return None; // already serviced this request this session
+    }
+
+    // Legacy servers upload via the generic support endpoint. They still need
+    // a successful, fresh storage-policy check before reading any log files.
+    if let Err(error) = cfg.resolve_support_mode().await {
+        debug!("log-requests: policy resolution failed: {error}");
+        return None;
+    }
+
+    // Only strict write-only storage disables remote support logs.
+    // Existing readable customer-storage orgs deliberately grant Screenpipe
+    // read access so cloud pipes and support workflows continue to work.
+    if matches!(
+        cfg.upload_mode,
+        EnterpriseUploadMode::DirectWriteOnly(_) | EnterpriseUploadMode::Blocked(_)
+    ) {
+        debug!("log-requests: disabled for write-only or unresolved mode");
+        return None;
     }
 
     info!("enterprise sync: admin requested device logs — collecting + uploading");
@@ -2950,6 +3359,7 @@ pub async fn run(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     on_auth_rejected: Option<Arc<dyn Fn() + Send + Sync>>,
     recording_startup_delay: Duration,
+    policy_http: tokio::sync::watch::Sender<Option<reqwest::Client>>,
 ) {
     info!(
         "enterprise sync: starting for device={} ingest_url={}",
@@ -2957,6 +3367,7 @@ pub async fn run(
     );
 
     let http = enterprise_http_client();
+    policy_http.send_replace(Some(http.clone()));
 
     let (screenshot_config, screenshot_updates) = tokio::sync::watch::channel(cfg.clone());
     let mut log_request_loop = screenshot_delivery::Worker(tokio::spawn(run_log_request_loop(
@@ -3271,6 +3682,7 @@ pub(crate) mod tests {
             shutdown,
             None,
             Duration::from_secs(60),
+            tokio::sync::watch::channel(None).0,
         )));
         tokio::time::timeout(Duration::from_secs(10), async {
             report_started.notified().await;
@@ -3322,17 +3734,25 @@ pub(crate) mod tests {
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::path("/api/enterprise/log-requests"))
-            .respond_with(wiremock::ResponseTemplate::new(200))
-            .expect(0)
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"requested": true, "requested_at": "2026-12-03T12:00:00Z"}),
+            ))
+            .expect(1)
             .mount(&server)
             .await;
         let dir = TempDir::new().unwrap();
-        // A previously readable worker must stop polling when policy changes.
+        // A previously readable worker must stop collecting when policy changes.
         let mut cfg = test_cfg(&dir, format!("{}/api/enterprise/ingest", server.uri()));
 
         let handled = fulfill_log_requests(&mut cfg, &enterprise_http_client(), None).await;
 
         assert!(handled.is_none());
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method.as_str() == "GET"));
         assert!(matches!(
             cfg.upload_mode,
             EnterpriseUploadMode::DirectWriteOnly(_)
@@ -3352,7 +3772,7 @@ pub(crate) mod tests {
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({ "desired_mode": "direct_upload_readable" })),
             )
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -3512,26 +3932,24 @@ pub(crate) mod tests {
 
         for status in [503, 200] {
             server.reset().await;
-            for (path, body) in [
-                (
-                    "/api/enterprise/storage-binding/mode",
-                    serde_json::json!({ "desired_mode": "hosted_ingest" }),
-                ),
-                (
-                    "/api/enterprise/log-requests",
+            wiremock::Mock::given(wiremock::matchers::path(
+                "/api/enterprise/storage-binding/mode",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .expect(0)
+            .mount(&server)
+            .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/api/enterprise/log-requests"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
                     serde_json::json!({
                         "requested": true, "requested_at": requested_at, "upload_version": 1,
                         "license_id": "workspace-1", "device_id": "canonical-dev-1"
                     }),
-                ),
-            ] {
-                wiremock::Mock::given(wiremock::matchers::method("GET"))
-                    .and(wiremock::matchers::path(path))
-                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
-                    .expect(1)
-                    .mount(&server)
-                    .await;
-            }
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
             wiremock::Mock::given(wiremock::matchers::method("PUT"))
                 .and(wiremock::matchers::path("/api/enterprise/log-requests"))
                 .and(wiremock::matchers::header("x-log-requested-at", requested_at))
@@ -3573,6 +3991,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn local_write_only_policy_prevents_support_poll_and_collection() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _mode_env = UploadModeEnvGuard::clear();
+        let server = wiremock::MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_cfg(&dir, format!("{}/api/enterprise/ingest", server.uri()));
+        for mode in [
+            "direct_upload_write_only",
+            "direct_upload_encrypted",
+            "invalid",
+        ] {
+            std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE", mode);
+            assert!(
+                fulfill_log_requests(&mut cfg, &enterprise_http_client(), None)
+                    .await
+                    .is_none()
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(!dir
+            .path()
+            .join("enterprise_support_log_pending.json")
+            .exists());
+    }
+
+    #[tokio::test]
     async fn log_requests_revoke_stale_readable_policy_and_recover_after_lookup_failure() {
         let _env_lock = ENV_LOCK.lock().unwrap();
         let _mode_env = UploadModeEnvGuard::clear();
@@ -3591,8 +4035,10 @@ pub(crate) mod tests {
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::path("/api/enterprise/log-requests"))
-            .respond_with(wiremock::ResponseTemplate::new(200))
-            .expect(0)
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"requested": true, "requested_at": "2026-12-03T12:00:00Z"}),
+            ))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -3616,10 +4062,9 @@ pub(crate) mod tests {
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/api/enterprise/log-requests"))
             .and(wiremock::matchers::header("x-device-id", "dev-1"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "requested": false })),
-            )
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "requested": true, "requested_at": "2026-12-03T12:00:00Z" }),
+            ))
             .expect(1)
             .mount(&server)
             .await;
@@ -3722,6 +4167,8 @@ pub(crate) mod tests {
 
     fn frame(id: i64, ts: &str, app: &str, text: &str) -> FrameRow {
         FrameRow {
+            monitor_name: None,
+            focused: None,
             accessibility_tree: None,
             frame_id: id,
             timestamp: ts.to_string(),
@@ -4726,6 +5173,7 @@ pub(crate) mod tests {
             shutdown,
             None,
             Duration::ZERO,
+            tokio::sync::watch::channel(None).0,
         ));
         tokio::time::timeout(Duration::from_secs(10), async {
             while !std::fs::read_to_string(&log_path)
@@ -5585,6 +6033,9 @@ pub(crate) mod tests {
         );
         let remote = super::super::device_config::RemoteDeviceConfig {
             license_key: "sek_rotated".to_string(),
+            workspace_kind: Some("enterprise".to_string()),
+            owner_clerk_id: None,
+            enabled_at: None,
             ingest_url: Some("https://new.example/api/enterprise/ingest".to_string()),
             org_name: Some("Acme".to_string()),
             desired_mode: Some("hosted_ingest".to_string()),
@@ -5595,6 +6046,51 @@ pub(crate) mod tests {
         assert_eq!(cfg.license_key, "sek_rotated");
         assert_eq!(cfg.ingest_url, "https://new.example/api/enterprise/ingest");
         assert!(!apply_rotated_device_config(&mut cfg, &remote));
+    }
+
+    #[test]
+    fn personal_cursor_clamps_pre_consent_timestamps_and_selects_personal_streams() {
+        let floor = chrono::DateTime::parse_from_rfc3339("2026-11-26T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut cursor = Cursor {
+            source_id: Some("legacy-db-uuid".to_string()),
+            last_frame_ts: Some("2026-11-26T11:00:00Z".to_string()),
+            last_audio_ts: Some("2026-11-26T13:00:00Z".to_string()),
+            ..Cursor::default()
+        };
+        cursor.boundary.frames = 7;
+        cursor.boundary.audio = 3;
+
+        cursor.clamp_to_consent_floor(floor, false);
+
+        assert_eq!(cursor.source_id, None);
+        assert_eq!(
+            cursor.last_frame_ts.as_deref(),
+            Some("2026-11-26T12:00:00.000Z")
+        );
+        assert_eq!(cursor.boundary.frames, 0);
+        // Timestamps already after consent floor keep their progress.
+        assert_eq!(
+            cursor.last_audio_ts.as_deref(),
+            Some("2026-11-26T13:00:00Z")
+        );
+        assert_eq!(cursor.boundary.audio, 3);
+        assert_eq!(
+            cursor.boundary.account_enrolled_at.as_deref(),
+            Some("2026-11-26T12:00:00.000Z")
+        );
+
+        let streams = personal_sync_streams();
+        assert!(
+            streams.frames
+                && streams.audio
+                && streams.parsed
+                && streams.ui_events
+                && streams.memories
+                && streams.snapshots
+        );
+        assert!(!streams.activities && !streams.starred);
     }
 
     struct UploadModeEnvGuard(Option<String>, Option<String>);
@@ -5873,6 +6369,8 @@ pub(crate) mod tests {
                         "read frame AX payloads: frame storage: read revision changed; retry the complete query".into()));
                 }
                 Ok(vec![FrameRow {
+                    monitor_name: None,
+                    focused: None,
                     frame_id: 1,
                     timestamp: "2026-08-04T00:01:00Z".into(),
                     app_name: None,
@@ -6035,6 +6533,7 @@ pub(crate) mod tests {
             shutdown,
             None,
             Duration::ZERO,
+            tokio::sync::watch::channel(None).0,
         ));
 
         // Ten failures cover the old doubling sequence through its hour cap.
@@ -8955,7 +9454,14 @@ pub(crate) mod tests {
         let dir = TempDir::new().unwrap();
         let cfg = frame_test_cfg(&server.uri(), &dir);
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        let worker = tokio::spawn(run(cfg, Arc::new(Stalled), shutdown, None, Duration::ZERO));
+        let worker = tokio::spawn(run(
+            cfg,
+            Arc::new(Stalled),
+            shutdown,
+            None,
+            Duration::ZERO,
+            tokio::sync::watch::channel(None).0,
+        ));
         let result = tokio::time::timeout(Duration::from_secs(3), uploaded.notified()).await;
         worker.abort();
         let _ = worker.await;
