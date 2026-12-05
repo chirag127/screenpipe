@@ -97,7 +97,7 @@ export function personalInstallerPlan(platform: string, environment: Record<stri
   }
   if (environment.SCREENPIPE_PREBUILT_FRONTEND) throw new Error("Personal installer must build its own frontend");
   return {
-    command: ["bun", "tauri", "build", "--target", "x86_64-pc-windows-msvc", "--bundles", "nsis", "--no-default-features", "--features", "custom-protocol,qwen3-asr,parakeet", "--config", "src-tauri/tauri.personal-windows.conf.json"],
+    command: ["bun", "tauri", "build", "--target", "x86_64-pc-windows-msvc", "--bundles", "nsis", "--features", "custom-protocol,qwen3-asr,parakeet", "--config", "src-tauri/tauri.personal-windows.conf.json", "--", "--no-default-features"],
     env: {
       ...environment,
       SCREENPIPE_PERSONAL_LOCAL_BUILD: "1",
