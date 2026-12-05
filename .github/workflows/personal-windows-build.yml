@@ -60,7 +60,7 @@ jobs:
           ./.github/scripts/setup-vulkan-windows.ps1 -Architecture x64 -InstallSdk
           ./.github/scripts/personal-windows-prerequisites.ps1
       - name: Validate build support
-        run: bun test .github/scripts/personal-windows-build.test.ts .github/scripts/verify-personal-artifact.test.ts .github/scripts/personal-release.test.ts apps/screenpipe-app-tauri/scripts/personal-installer.test.ts apps/screenpipe-app-tauri/scripts/native-build-queue.test.ts apps/screenpipe-app-tauri/scripts/native_dependency_cache.test.js
+        run: bun test ./.github/scripts/personal-windows-build.test.ts ./.github/scripts/verify-personal-artifact.test.ts ./.github/scripts/personal-release.test.ts ./apps/screenpipe-app-tauri/scripts/personal-installer.test.ts ./apps/screenpipe-app-tauri/scripts/native-build-queue.test.ts ./apps/screenpipe-app-tauri/scripts/native_dependency_cache.test.js
       - name: Frontend tests
         working-directory: apps/screenpipe-app-tauri
         run: bun run test
