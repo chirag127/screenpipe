@@ -156,10 +156,27 @@ exit $result
 
 test('personal installer uses release NSIS without managed features or upstream signing', () => {
   const plan = personalInstallerPlan('win32', {});
-  expect(plan.command).toEqual(['bun', 'tauri', 'build', '--target', 'x86_64-pc-windows-msvc', '--bundles', 'nsis', '--no-default-features', '--features', 'custom-protocol,qwen3-asr,parakeet', '--config', 'src-tauri/tauri.personal-windows.conf.json']);
+  expect(plan.command).toEqual(['bun', 'tauri', 'build', '--target', 'x86_64-pc-windows-msvc', '--bundles', 'nsis', '--features', 'custom-protocol,qwen3-asr,parakeet', '--config', 'src-tauri/tauri.personal-windows.conf.json', '--', '--no-default-features']);
   expect(plan.env.SCREENPIPE_PERSONAL_LOCAL_BUILD).toBe('1');
   expect(plan.env.NEXT_PUBLIC_SCREENPIPE_PERSONAL_LOCAL_BUILD).toBe('1');
   expect(plan.env.SCREENPIPE_FORCE_FRONTEND_BUILD).toBe('1');
+});
+
+test('personal installer arguments are accepted by the installed Tauri parser', () => {
+  const { command } = personalInstallerPlan('win32', {});
+  const separator = command.indexOf('--');
+  const tauriArgs = separator < 0 ? command.slice(2) : command.slice(2, separator);
+  // Help exits in the argument parser: no frontend hooks, Cargo, or installer runs.
+  // Keep it after the planned Tauri options so unsupported flags still fail.
+  const result = Bun.spawnSync([
+    process.execPath,
+    join(import.meta.dir, '../node_modules/@tauri-apps/cli/tauri.js'),
+    ...tauriArgs, '--help',
+  ], { cwd: join(import.meta.dir, '..') });
+  expect({ code: result.exitCode, stderr: result.stderr.toString() }).toEqual({ code: 0, stderr: '' });
+  expect(result.stdout.toString()).toContain('--bundles');
+  expect(separator).toBeGreaterThan(2);
+  expect(command.slice(separator + 1)).toEqual(['--no-default-features']);
 });
 
 test('personal installer fails closed on unsupported platform, signing or injected frontend', () => {
