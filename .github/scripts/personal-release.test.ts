@@ -24,6 +24,18 @@ test('private delivery workflow only handles completed main builds with isolated
   expect(delivery.env.PERSONAL_RELEASES_CREDENTIAL_REVIEWED).toBe('${{ vars.PERSONAL_RELEASES_CREDENTIAL_REVIEWED }}');
 });
 
+test.each(['personal-windows-delivery', 'personal-windows-build'])('%s passes explicit file paths to Bun test, including hidden-directory guards', async (name) => {
+  const workflow: any = Bun.YAML.parse(await Bun.file(new URL(`../workflows/${name}.yml`, import.meta.url)).text());
+  const steps = Object.values(workflow.jobs).flatMap((job: any) => job.steps);
+  const guard = steps.find((step: any) => step.run?.startsWith('bun test '));
+  expect(guard).toBeDefined();
+  const paths = guard.run.trim().split(/\s+/).slice(2);
+  expect(paths).toContain('./.github/scripts/personal-release.test.ts');
+  expect(paths).toContain('./.github/scripts/verify-personal-artifact.test.ts');
+  expect(paths).toContain('./.github/scripts/personal-windows-build.test.ts');
+  for (const path of paths) expect(path.startsWith('./')).toBe(true);
+});
+
 test('delivery resumes a draft and is idempotent after publishing without replacing assets', async () => {
   const root = mkdtempSync(join(tmpdir(), 'personal-delivery-'));
   const bundle = join(root, 'apps/screenpipe-app-tauri/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis');
