@@ -74,6 +74,8 @@ jobs:
         working-directory: apps/screenpipe-app-tauri
         env:
           CMAKE_GENERATOR: 'Ninja Multi-Config'
+          # opt-level="s" selects MinSizeRel, which Ninja Multi-Config omits by default.
+          CMAKE_CONFIGURATION_TYPES: 'Debug;Release;RelWithDebInfo;MinSizeRel'
         run: bun run build:personal-installer
       - name: Stage runtime and source manifest
         run: bun .github/scripts/personal-windows-artifact.ts
