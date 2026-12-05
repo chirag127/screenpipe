@@ -24,6 +24,8 @@
 
 let _port = 3030;
 let _apiKey: string | null = null;
+// Local IPC only; never put this credential in cookies, URLs or generic headers.
+let _resourceControlKey: string | null = null;
 let _authEnabled = false;
 let _initialized = false;
 let _initPromise: Promise<void> | null = null;
@@ -33,11 +35,13 @@ type LocalApiConfig = {
   key: string | null;
   port: number;
   auth_enabled: boolean;
+  resource_control_key?: string | null;
 };
 
 function applyApiConfig(config: LocalApiConfig): void {
   _port = config.port;
   _apiKey = config.key;
+  _resourceControlKey = config.resource_control_key ?? null;
   _authEnabled = config.auth_enabled;
 
   if (_authEnabled && _apiKey && typeof document !== "undefined") {
@@ -244,12 +248,16 @@ export async function localFetch(
     // is sometimes handed a full URL (e.g. a notification `api` action), and a
     // notification is attacker-controllable — attaching the key to an off-box
     // host would leak it. Non-local targets go out unauthenticated.
-    if (_authEnabled && _apiKey && isLocalApiUrl(url)) {
+    const resourceControl = isResourceControlUrl(url);
+    const key = _authEnabled ? _apiKey : resourceControl ? _resourceControlKey : null;
+    if (key && isLocalApiUrl(url)) {
       const headers = new Headers(init?.headers);
       if (!headers.has("Authorization")) {
-        headers.set("Authorization", `Bearer ${_apiKey}`);
+        headers.set("Authorization", `Bearer ${key}`);
       }
-      return fetch(url, { ...init, headers });
+      // These controls never redirect. Do not forward their desktop credential
+      // to another local path/origin if a response unexpectedly redirects.
+      return fetch(url, { ...init, headers, ...(resourceControl ? { redirect: "error" as const } : {}) });
     }
     return fetch(url, init);
   };
@@ -261,6 +269,12 @@ export async function localFetch(
   }
 
   return response;
+}
+
+function isResourceControlUrl(url: string): boolean {
+  if (!isLocalApiUrl(url)) return false;
+  const path = new URL(url, getApiBaseUrl()).pathname;
+  return path === "/resources/health" || path === "/memories/external-sync/snooze";
 }
 
 export function isLocalApiUrl(

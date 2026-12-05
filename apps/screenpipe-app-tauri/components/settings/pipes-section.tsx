@@ -6,6 +6,7 @@
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useInterval } from "@/lib/hooks/use-interval";
+import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
 import { screenpipeWebUrl } from "@/lib/web-url";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -1441,6 +1442,7 @@ export function PipesSection() {
   }, [apiBase, availableConnections, composioToken]);
 
   const checkForUpdates = useCallback(async () => {
+    if (PERSONAL_LOCAL_BUILD) return;
     try {
       const res = await fetch(`${apiBase}/pipes/store/check-updates`);
       if (!res.ok) return;
@@ -1852,7 +1854,8 @@ export function PipesSection() {
             const local = (await exists(md)) ? await readTextFile(md) : null;
             const plan = planTeamPipeSync(
               { name: c.key, raw_content: v?.raw_content, version: v?.version },
-              local
+              local,
+              !PERSONAL_LOCAL_BUILD
             );
             if (plan.action === "install" || plan.action === "update") {
               if (local == null) await mkdir(dir, { recursive: true });
@@ -1921,7 +1924,7 @@ export function PipesSection() {
     checkForUpdates();
 
     // Auto-update unmodified pipes
-    if (settings?.autoUpdatePipes !== false && !autoUpdateRan.current) {
+    if (!PERSONAL_LOCAL_BUILD && settings?.autoUpdatePipes !== false && !autoUpdateRan.current) {
       autoUpdateRan.current = true;
       (async () => {
         try {

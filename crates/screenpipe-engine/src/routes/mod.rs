@@ -51,3 +51,4 @@ pub(crate) mod workflow_workspace;
 pub mod starred;
 
 pub(crate) mod privacy_release;
+pub(crate) mod resource_health;

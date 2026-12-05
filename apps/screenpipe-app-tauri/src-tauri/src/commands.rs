@@ -623,6 +623,7 @@ pub async fn get_local_api_config(app_handle: tauri::AppHandle) -> serde_json::V
             if let Some(ref core) = *guard {
                 return serde_json::json!({
                     "key": core.local_api_key,
+                    "resource_control_key": core.resource_control_key,
                     "port": core.port,
                     "auth_enabled": core.local_api_key.is_some(),
                 });
@@ -5126,6 +5127,9 @@ pub async fn rollback_to_version(
     version: String,
 ) -> Result<(), String> {
     use crate::RecordingState;
+    if crate::personal_local_build() {
+        return Err("App updates are disabled in this personal build; maintain it manually from reviewed source.".into());
+    }
     info!("rollback_to_version: installing v{}", version);
 
     // Stop recording first

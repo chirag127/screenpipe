@@ -1,6 +1,6 @@
 // screenpipe — AI that knows everything you've seen, said, or heard
 // https://screenpipe.com
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -54,11 +54,33 @@ export function stageArtifact(repo: string, sha: string): void {
   writeFileSync(join(output, 'SHA256SUMS'), checksums.join('\n') + '\n');
 }
 
+export function stageInstaller(repo: string, sha: string, runId: string, runAttempt = 1): void {
+  if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Expected exact 40-character source SHA');
+  if (!/^[1-9][0-9]*$/.test(runId)) throw new Error('Expected numeric run ID');
+  if (!Number.isSafeInteger(runAttempt) || runAttempt < 1) throw new Error('Expected positive run attempt');
+  const bundle = join(repo, 'apps/screenpipe-app-tauri/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis');
+  const output = join(repo, 'personal-windows-artifact');
+  if (existsSync(output)) throw new Error('Artifact output must not already exist');
+  const installers = existsSync(bundle) ? readdirSync(bundle).filter(name => name.endsWith('.exe')) : [];
+  if (installers.length !== 1) throw new Error('Expected exactly one queued release installer');
+  const source = join(bundle, installers[0]);
+  if (lstatSync(source).isSymbolicLink() || !lstatSync(source).isFile()) throw new Error('Installer must be a regular file');
+  mkdirSync(output);
+  const installer = 'screenpipe-unsigned-x64-setup.exe';
+  copyFileSync(source, join(output, installer));
+  writeFileSync(join(output, 'source.json'), JSON.stringify({
+    sourceSha: sha, runId, runAttempt, personalLocalBuild: true, profile: 'release',
+    format: 'nsis', installMode: 'perMachine', signed: false, installer,
+  }, null, 2) + '\n');
+  writeFileSync(join(output, 'SHA256SUMS'), [installer, 'source.json'].map(name =>
+    `${sha256(readFileSync(join(output, name)))}  ${name}`).join('\n') + '\n');
+}
+
 if (import.meta.main) {
   if (process.env.SCREENPIPE_PERSONAL_LOCAL_BUILD !== '1') throw new Error('Personal build flag required');
   const repo = resolve(import.meta.dir, '../..');
   const git = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd: repo });
   const sha = git.stdout.toString().trim();
   if (git.exitCode !== 0 || sha !== process.env.GITHUB_SHA) throw new Error('Checkout does not match Actions source SHA');
-  stageArtifact(repo, sha);
+  stageInstaller(repo, sha, process.env.GITHUB_RUN_ID ?? '', Number(process.env.GITHUB_RUN_ATTEMPT));
 }

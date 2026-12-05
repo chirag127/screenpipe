@@ -673,10 +673,15 @@ fn sibling_enterprise_endpoint(ingest_url: &str, endpoint: &str) -> String {
 mod tests {
     use super::*;
 
-    struct UploadEnvironment(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    struct UploadEnvironment {
+        prior: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        // Keep the shared lock through restoration in Drop, including across awaits.
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
 
     impl UploadEnvironment {
         fn clear() -> Self {
+            let lock = super::super::tests::ENV_LOCK.lock().unwrap();
             let names = [
                 "SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS",
                 "SCREENPIPE_ENTERPRISE_UPLOAD_DESTINATION_HOST",
@@ -692,19 +697,34 @@ mod tests {
             for name in names {
                 std::env::remove_var(name);
             }
-            Self(prior)
+            Self { prior, _lock: lock }
         }
     }
 
     impl Drop for UploadEnvironment {
         fn drop(&mut self) {
-            for (name, value) in &self.0 {
+            for (name, value) in &self.prior {
                 match value {
                     Some(value) => std::env::set_var(name, value),
                     None => std::env::remove_var(name),
                 }
             }
         }
+    }
+
+    #[test]
+    fn upload_environment_holds_the_shared_sync_lock() {
+        let environment = UploadEnvironment::clear();
+        let contended = matches!(
+            super::super::tests::ENV_LOCK.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        );
+        // Drop before asserting so a regression cannot poison the shared lock.
+        drop(environment);
+        assert!(
+            contended,
+            "upload fixtures must exclude sync environment readers"
+        );
     }
 
     #[test]
@@ -900,6 +920,7 @@ mod tests {
 
     #[tokio::test]
     async fn mode_resolve_surfaces_rejected_saved_key_for_account_recovery() {
+        let _environment = UploadEnvironment::clear();
         for status in [401, 403] {
             let server = wiremock::MockServer::start().await;
             wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -924,6 +945,7 @@ mod tests {
 
     #[tokio::test]
     async fn mode_resolve_keeps_transient_control_plane_failures_fail_closed() {
+        let _environment = UploadEnvironment::clear();
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
@@ -1085,11 +1107,7 @@ mod tests {
 
     #[test]
     fn pinned_hosts_env_parsing_handles_lists_and_absence() {
-        let prior = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS").ok();
-        let prior_legacy = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_DESTINATION_HOST").ok();
-
-        std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS");
-        std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_DESTINATION_HOST");
+        let _environment = UploadEnvironment::clear();
         assert!(pinned_hosts_from_env().is_empty());
 
         std::env::set_var(
@@ -1114,15 +1132,6 @@ mod tests {
         // must keep direct upload blocked instead of resurrecting a stale pin.
         std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS", " ");
         assert!(pinned_hosts_from_env().is_empty());
-
-        match prior {
-            Some(v) => std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS", v),
-            None => std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS"),
-        }
-        match prior_legacy {
-            Some(v) => std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_DESTINATION_HOST", v),
-            None => std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_DESTINATION_HOST"),
-        }
     }
 
     #[tokio::test]
@@ -1233,11 +1242,7 @@ mod tests {
 
     #[test]
     fn direct_upload_fails_closed_without_pin_and_allows_explicit_escape_hatch() {
-        let prior_pin = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS").ok();
-        let prior_allow = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED").ok();
-
-        std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS");
-        std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED");
+        let _environment = UploadEnvironment::clear();
 
         // No pin, no escape hatch → fail closed.
         match check_pinned_upload_destination() {
@@ -1263,25 +1268,11 @@ mod tests {
         // …but non-affirmative values do not unlock the legacy behavior.
         std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED", "0");
         assert!(check_pinned_upload_destination().is_err());
-
-        match prior_pin {
-            Some(v) => std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS", v),
-            None => std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS"),
-        }
-        match prior_allow {
-            Some(v) => std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED", v),
-            None => std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED"),
-        }
     }
 
     #[test]
     fn from_env_direct_mode_refuses_to_start_without_pin() {
-        let prior_pin = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS").ok();
-        let prior_allow = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED").ok();
-        let prior_mode = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE").ok();
-
-        std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS");
-        std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED");
+        let _environment = UploadEnvironment::clear();
         std::env::set_var(
             "SCREENPIPE_ENTERPRISE_UPLOAD_MODE",
             "direct_upload_readable",
@@ -1291,19 +1282,6 @@ mod tests {
             EnterpriseUploadMode::from_env("https://ingest.example/api/enterprise/ingest")
                 .is_none()
         );
-
-        match prior_pin {
-            Some(v) => std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS", v),
-            None => std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS"),
-        }
-        match prior_allow {
-            Some(v) => std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED", v),
-            None => std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED"),
-        }
-        match prior_mode {
-            Some(v) => std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE", v),
-            None => std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE"),
-        }
     }
 
     #[test]

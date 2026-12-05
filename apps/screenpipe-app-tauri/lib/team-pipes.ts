@@ -145,14 +145,16 @@ export function nextShareVersion(existingValue: unknown): number {
 export type TeamPipeSyncPlan =
   | { action: "install"; content: string }
   | { action: "update"; content: string }
-  | { action: "skip"; reason: "invalid" | "not-team-managed" | "up-to-date" };
+  | { action: "skip"; reason: "invalid" | "not-team-managed" | "up-to-date" | "updates-disabled" };
 
 /** Decide what to do for one received share given the local file state.
  * `localContent` is null when no local pipe with that name exists. */
 export function planTeamPipeSync(
   remote: Partial<TeamPipePayload> | undefined,
-  localContent: string | null
+  localContent: string | null,
+  updatesEnabled = true
 ): TeamPipeSyncPlan {
+  if (!updatesEnabled) return { action: "skip", reason: "updates-disabled" };
   if (
     !remote ||
     !remote.name ||

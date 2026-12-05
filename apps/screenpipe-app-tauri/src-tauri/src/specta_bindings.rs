@@ -35,6 +35,39 @@ fn typescript_exporter() -> Typescript {
     Typescript::default().bigint(BigIntExportBehavior::Number)
 }
 
+/// tauri-specta stores constants in a randomly seeded HashMap and renders each
+/// JSON value on one line. Sort only those declarations, never commands/types.
+fn normalize_constant_order(content: &str) -> String {
+    const START: &str = "/** user-defined constants **/";
+    const END: &str = "/** user-defined types **/";
+    let Some(start) = content.find(START) else {
+        return content.to_owned();
+    };
+    let start = start + START.len();
+    let Some(end) = content[start..].find(END).map(|offset| start + offset) else {
+        return content.to_owned();
+    };
+    let mut lines: Vec<_> = content[start..end].split('\n').collect();
+    let mut declarations: Vec<_> = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("export const "))
+        .collect();
+    declarations.sort_unstable();
+    let mut declarations = declarations.into_iter();
+    for line in &mut lines {
+        if line.starts_with("export const ") {
+            *line = declarations.next().expect("one declaration per slot");
+        }
+    }
+    format!(
+        "{}{}{}",
+        &content[..start],
+        lines.join("\n"),
+        &content[end..]
+    )
+}
+
 /// Export bindings using an already-built tauri-specta registry.
 pub fn export_typescript_bindings_with(
     path: &Path,
@@ -52,6 +85,7 @@ pub fn export_typescript_bindings_with(
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
+    let normalized = normalize_constant_order(&normalized);
     let normalized = format!(
         "{}{}",
         GENERATED_SOURCE_HEADER,
@@ -105,6 +139,47 @@ mod tests {
         let dir = env::temp_dir().join("screenpipe-tauri-specta");
         let _ = std::fs::create_dir_all(&dir);
         dir.join(name)
+    }
+
+    #[test]
+    fn constant_order_is_stable_without_changing_other_sections() {
+        let prefix = "/** user-defined commands **/\nexport const commands = {};\n\n/** user-defined constants **/\n\n";
+        let suffix = "\n\n/** user-defined types **/\nexport type Example = string;\n";
+        let first = "export const DEFAULT_SCREENSHOT_FRAME_RATE = 2 as const;";
+        let second = "export const MAX_SCREENSHOT_FRAME_RATE = 2147483647 as const;";
+        let expected = format!("{prefix}{first}\n{second}{suffix}");
+        assert_eq!(
+            normalize_constant_order(&format!("{prefix}{second}\n{first}{suffix}")),
+            expected
+        );
+        assert_eq!(normalize_constant_order(&expected), expected);
+        assert_eq!(normalize_constant_order("no constants\n"), "no constants\n");
+    }
+
+    #[test]
+    fn fresh_registries_export_identical_constant_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ts");
+        let mut previous = None;
+        for _ in 0..32 {
+            let builder = tauri_specta::Builder::<tauri::Wry>::new()
+                .constant("MAX_SCREENSHOT_FRAME_RATE", 2147483647u32)
+                .constant("DEFAULT_SCREENSHOT_FRAME_RATE", 2u32);
+            export_typescript_bindings_with(&path, builder).unwrap();
+            let content = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                content
+                    .find("export const DEFAULT_SCREENSHOT_FRAME_RATE")
+                    .unwrap()
+                    < content
+                        .find("export const MAX_SCREENSHOT_FRAME_RATE")
+                        .unwrap()
+            );
+            if let Some(previous) = &previous {
+                assert_eq!(&content, previous);
+            }
+            previous = Some(content);
+        }
     }
 
     /// Exports bindings to the checked-in file when `UPDATE_TAURI_BINDINGS=1`.

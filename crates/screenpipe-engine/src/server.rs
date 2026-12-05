@@ -164,6 +164,10 @@ fn search_query_concurrency(read_pool_max: u32) -> usize {
 }
 
 pub struct AppState {
+    pub resource_health: Option<Arc<crate::resource_health::ResourceHealthCache>>,
+    /// Desktop-only credential for resource health and automatic sync controls.
+    pub resource_control_key: Option<String>,
+    pub external_memory_sync: Option<Arc<crate::external_memory_sync::ExternalMemorySyncScheduler>>,
     pub db: Arc<DatabaseManager>,
     pub history_access: HistoryAccessPolicy,
     pub audio_manager: Arc<AudioManager>,
@@ -257,6 +261,9 @@ pub struct AppState {
 }
 
 pub struct SCServer {
+    pub resource_health: Option<Arc<crate::resource_health::ResourceHealthCache>>,
+    /// Desktop-only credential for resource health and automatic sync controls.
+    pub resource_control_key: Option<String>,
     pub diagnostic_shutdown: Arc<DiagnosticShutdown>,
     pub diagnostic_report_interval: Duration,
     /// Exact catalog directory supplied by the desktop owner; never inferred from another app.
@@ -422,6 +429,8 @@ impl SCServer {
             secret_store: None,
             oauth_refresher: None,
             external_memory_sync: None,
+            resource_health: None,
+            resource_control_key: None,
             high_fps_controller: None,
             vision_manager: Arc::new(ArcSwap::from_pointee(None)),
             timeline_disabled: false,
@@ -847,6 +856,9 @@ impl SCServer {
         }
 
         let app_state = Arc::new(AppState {
+            resource_health: self.resource_health.clone(),
+            resource_control_key: self.resource_control_key.clone(),
+            external_memory_sync: self.external_memory_sync.clone(),
             db: protected_db.clone(),
             history_access: self.history_access.clone(),
             audio_manager: self.audio_manager.clone(),
@@ -1170,6 +1182,12 @@ impl SCServer {
 
         // Build the main router with all routes
         let router = Router::new()
+            .route("/resources/health", get(crate::routes::resource_health::status))
+            .route(
+                "/memories/external-sync/snooze",
+                get(crate::routes::resource_health::snooze_status)
+                    .post(crate::routes::resource_health::set_snooze),
+            )
             .route(
                 "/privacy/status",
                 get(crate::routes::privacy_release::status),

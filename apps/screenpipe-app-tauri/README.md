@@ -45,6 +45,17 @@ their normal credentials and authorization. Configure a local model or your own
 provider credentials separately. This is not permission for commercial use,
 redistribution as a commercial service, or bypassing hosted authorization.
 
+Personal-local builds also disable app update checks, downloads, installs,
+rollback, and automatic restart-to-update, including native boot/periodic jobs
+and manual update commands. The installed version remains visible. Saved update
+preferences and remote overrides cannot enable these paths. Store task-template
+checks/updates and automatic bundled/team template refreshes are disabled;
+installed tasks still load and run, and privacy/authentication controls remain
+unchanged. Maintain the app by reviewing source changes and rebuilding with the
+same flag; maintain task templates by reviewing and editing their local copies.
+The version page is informational, not an in-app update path. Ordinary builds
+retain their existing update behavior.
+
 ## Workflows integration preview
 
 The workspace toggle in `/home` switches between Memory and Workflows. In the
@@ -167,6 +178,33 @@ access, or WebKit-only layout/focus behavior. Check those changes in Tauri
 before considering them complete. This command queues its initial native
 compile across all local Screenpipe worktrees, then releases the queue slot for
 the live app; see [`docs/macos-dev-builds.md`](../../docs/macos-dev-builds.md).
+
+## Local resource health and automatic memory sync
+
+In Settings → Screen, expand **Local resource health** to read the existing
+resource monitor's latest aggregate. The panel does not start a sampler and
+polls sequentially only while expanded and the document is visible. It reports
+collecting, current, stale (90 seconds old), or unavailable. CPU is summed across
+the process tree (100% per logical core); summed RSS is in GiB and may count
+shared pages more than once. Available RAM is system-wide. No process names,
+paths, recorded content, history, or new telemetry are included.
+
+In Connections, **Automatic memory sync** can be snoozed for one hour or 24 hours,
+or resumed early. The bounded expiry is persisted in the engine data directory.
+Only future automatic external-memory export passes are deferred; recording,
+running work, manual Sync now, and disabled destinations are unchanged. Resume
+restores eligibility at the next five-minute scheduler check, not an immediate
+export. Existing search-only restrictions still apply.
+
+`GET /resources/health` and `GET /memories/external-sync/snooze` are read-only.
+`POST /memories/external-sync/snooze` accepts `{ "seconds": 0..86400 }`, where
+zero resumes the normal schedule. These endpoints require the local API bearer
+key, not a pipe token; they are unavailable without that key. No API-auth setting
+is changed automatically.
+
+Browser-mock fixtures accept `resourceState=collecting|current|stale|unavailable`
+in the URL. Snooze controls modify only in-memory mock state in browser-mock mode;
+that mode does not prove native persistence or scheduler behavior.
 
 ## localization integration
 

@@ -42,6 +42,7 @@ type BuildMode =
   | "persistence-package"
   | "persistence-bundle"
   | "enterprise-bundle"
+  | "personal-installer"
   | "warmup"
   | "test-hold";
 
@@ -87,6 +88,23 @@ export function nativeTestCommand(args: string[]): string[] {
     "--profile", "debug-dev",
     ...args,
   ];
+}
+
+export function personalInstallerPlan(platform: string, environment: Record<string, string | undefined>) {
+  if (platform !== "win32") throw new Error("Personal installer requires Windows");
+  if (environment.SCREENPIPE_PERSONAL_SIGN && environment.SCREENPIPE_PERSONAL_SIGN !== "0") {
+    throw new Error("Personal signing is not configured; refusing unsigned fallback");
+  }
+  if (environment.SCREENPIPE_PREBUILT_FRONTEND) throw new Error("Personal installer must build its own frontend");
+  return {
+    command: ["bun", "tauri", "build", "--target", "x86_64-pc-windows-msvc", "--bundles", "nsis", "--no-default-features", "--features", "custom-protocol,qwen3-asr,parakeet", "--config", "src-tauri/tauri.personal-windows.conf.json"],
+    env: {
+      ...environment,
+      SCREENPIPE_PERSONAL_LOCAL_BUILD: "1",
+      NEXT_PUBLIC_SCREENPIPE_PERSONAL_LOCAL_BUILD: "1",
+      SCREENPIPE_FORCE_FRONTEND_BUILD: "1",
+    } as Record<string, string>,
+  };
 }
 
 export function parseEnterpriseBundleArgs(args: string[]): {
@@ -428,6 +446,7 @@ function modeLabel(mode: BuildMode): string {
     case "persistence-package": return "Windows persistent enterprise installer build";
     case "persistence-bundle": return "Windows persistent enterprise installer bundle";
     case "enterprise-bundle": return "Windows ordinary enterprise test installer bundle";
+    case "personal-installer": return "Windows personal release installer build";
     case "warmup": return "Tauri dev compile warm-up";
     case "test-hold": return "queue self-test";
   }
@@ -441,6 +460,11 @@ async function perform(mode: BuildMode, args: string[]): Promise<number> {
 
   const env = localSccacheEnvironment();
   switch (mode) {
+    case "personal-installer": {
+      if (args.length) throw new Error("Personal installer does not accept build overrides");
+      const plan = personalInstallerPlan(process.platform, env);
+      return run(plan.command, plan.env);
+    }
     case "build":
       return run(["bun", "tauri", "build", "--no-bundle", "--", "--profile", "debug-dev"], env);
     case "e2e":
@@ -734,6 +758,7 @@ async function main(): Promise<number> {
     "persistence-package",
     "persistence-bundle",
     "enterprise-bundle",
+    "personal-installer",
     "test-hold",
   ].includes(mode)) {
     return queue(mode as BuildMode, args);

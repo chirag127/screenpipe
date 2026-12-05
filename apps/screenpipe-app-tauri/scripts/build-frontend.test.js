@@ -34,6 +34,21 @@ test('localization mode and finalized snapshot invalidate the frontend cache; ra
 	}
 })
 
+test('personal build policy invalidates the cached frontend', async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), 'screenpipe-personal-hash-'))
+	const prior = process.env.SCREENPIPE_PERSONAL_LOCAL_BUILD
+	try {
+		process.env.SCREENPIPE_PERSONAL_LOCAL_BUILD = '0'
+		const ordinary = await computeInputHash(root)
+		process.env.SCREENPIPE_PERSONAL_LOCAL_BUILD = '1'
+		expect(await computeInputHash(root)).not.toBe(ordinary)
+	} finally {
+		if (prior === undefined) delete process.env.SCREENPIPE_PERSONAL_LOCAL_BUILD
+		else process.env.SCREENPIPE_PERSONAL_LOCAL_BUILD = prior
+		await fs.rm(root, { recursive: true, force: true })
+	}
+})
+
 test('native backend changes do not invalidate the frontend input hash', async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), 'screenpipe-frontend-hash-'))
 	try {

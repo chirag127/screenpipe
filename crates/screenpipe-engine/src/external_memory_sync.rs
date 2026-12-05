@@ -37,7 +37,7 @@ use screenpipe_core::memories::external_sync::{
 };
 use screenpipe_db::DatabaseManager;
 use screenpipe_secrets::SecretStore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -62,6 +62,77 @@ pub const IMPORTANCE_FLOOR: f64 = 0.4;
 /// the renderer anyway; pulling more would just waste a query. 1000 leaves
 /// plenty of headroom for the importance filter and human export.
 const FETCH_LIMIT: u32 = 1000;
+
+/// A snooze is bounded to one day and affects only future automatic passes.
+pub const MAX_SNOOZE_SECONDS: u64 = 24 * 60 * 60;
+const SNOOZE_FILE: &str = "external-memory-sync-snooze.json";
+static SNOOZE_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SnoozeRecord {
+    created_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SnoozeStatus {
+    pub snoozed_until: Option<u64>,
+}
+
+impl SnoozeRecord {
+    fn status(&self, now: u64) -> SnoozeStatus {
+        // Invalid records or a clock rollback must not create an indefinite pause.
+        let valid = self.created_at <= now
+            && self.expires_at > now
+            && self.expires_at.saturating_sub(self.created_at) <= MAX_SNOOZE_SECONDS;
+        SnoozeStatus { snoozed_until: valid.then_some(self.expires_at) }
+    }
+}
+
+pub async fn snooze_status(dir: &std::path::Path) -> Result<SnoozeStatus> {
+    read_snooze(dir).await.map(|record| record.status(now_unix()))
+}
+
+async fn read_snooze(dir: &std::path::Path) -> Result<SnoozeRecord> {
+    match tokio::fs::read(dir.join(SNOOZE_FILE)).await {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SnoozeRecord::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub async fn set_snooze(dir: &std::path::Path, seconds: u64) -> Result<SnoozeStatus> {
+    anyhow::ensure!(seconds <= MAX_SNOOZE_SECONDS, "snooze exceeds one day");
+    let _write = SNOOZE_WRITES.lock().await;
+    let now = now_unix();
+    let record = SnoozeRecord { created_at: now, expires_at: now.saturating_add(seconds) };
+    let body = serde_json::to_string(&record)?;
+    let path = dir.join(SNOOZE_FILE);
+    // Keep fsync off the async runtime; acknowledge only after the atomic write.
+    // The blocking write outlives a cancelled HTTP request. Keep serialization
+    // until it finishes so an older snooze cannot overwrite a newer resume.
+    tokio::task::spawn_blocking(move || {
+        let _write = _write;
+        write_atomic_full(&path, &body)
+    }).await??;
+    Ok(record.status(now))
+}
+
+async fn automatic_sync_allowed(dir: &std::path::Path) -> bool {
+    if screenpipe_core::background_work::is_suspended() {
+        return false;
+    }
+    let allowed = match snooze_status(dir).await {
+        Ok(status) => status.snoozed_until.is_none(),
+        Err(_) => {
+            // An unreadable optional snooze must not disable automatic sync forever.
+            warn!("external memory sync: snooze unavailable; continuing normal schedule");
+            true
+        }
+    };
+    allowed && !screenpipe_core::background_work::is_suspended()
+}
 
 #[derive(Debug, Default)]
 struct MetricsInner {
@@ -144,7 +215,7 @@ impl ExternalMemorySyncScheduler {
             );
             sleep_cancellable(&running, STARTUP_DELAY).await;
             while running.load(Ordering::SeqCst) {
-                if screenpipe_core::background_work::is_suspended() {
+                if !automatic_sync_allowed(&dir_clone).await {
                     sleep_cancellable(&running, SCAN_INTERVAL).await;
                     continue;
                 }
@@ -506,6 +577,71 @@ mod tests {
             importance,
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn snooze_expiry_is_bounded_and_clock_rollback_resumes() {
+        let record = SnoozeRecord { created_at: 100, expires_at: 200 };
+        assert_eq!(record.status(100).snoozed_until, Some(200));
+        assert_eq!(record.status(199).snoozed_until, Some(200));
+        assert_eq!(record.status(200).snoozed_until, None);
+        assert_eq!(record.status(99).snoozed_until, None);
+        assert_eq!(SnoozeRecord { created_at: 100, expires_at: 101 + MAX_SNOOZE_SECONDS }.status(100).snoozed_until, None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(background_work)]
+    async fn snooze_persists_resumes_and_preserves_global_suspend() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(snooze_status(dir.path()).await.unwrap().snoozed_until.is_none());
+        let saved = set_snooze(dir.path(), 3600).await.unwrap();
+        assert!(saved.snoozed_until.is_some());
+        // Reading from disk again models restarting the scheduler.
+        assert_eq!(snooze_status(dir.path()).await.unwrap().snoozed_until, saved.snoozed_until);
+        assert!(!automatic_sync_allowed(dir.path()).await);
+        assert!(set_snooze(dir.path(), MAX_SNOOZE_SECONDS + 1).await.is_err());
+        assert_eq!(snooze_status(dir.path()).await.unwrap().snoozed_until, saved.snoozed_until);
+        set_snooze(dir.path(), 0).await.unwrap();
+        assert!(automatic_sync_allowed(dir.path()).await);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { screenpipe_core::background_work::set_suspended(false); }
+        }
+        let _reset = Reset;
+        screenpipe_core::background_work::set_suspended(true);
+        set_snooze(dir.path(), 0).await.unwrap();
+        assert!(!automatic_sync_allowed(dir.path()).await);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(background_work)]
+    async fn snooze_does_not_block_manual_sync_or_enable_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(dir.path().join("connections.json"), json!({
+            "claude-code": {"enabled": false, "credentials": {}},
+            "obsidian-memories": {"enabled": true, "credentials": {"vault_path": vault}}
+        }).to_string()).unwrap();
+        set_snooze(dir.path(), 3600).await.unwrap();
+        let db = DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap();
+        let results = run_once(&db, None, dir.path()).await;
+        assert_eq!(results.len(), 3);
+        assert!(matches!(results.iter().find(|r| r.destination_id == Destination::OBSIDIAN.id).unwrap().outcome, Ok(SyncOutcome::Wrote { .. })));
+        assert!(vault.join("screenpipe/screenpipe-memories.md").exists());
+        assert!(matches!(results.iter().find(|r| r.destination_id == Destination::CLAUDE_CODE.id).unwrap().outcome, Ok(SyncOutcome::Skipped { .. })));
+        assert!(!automatic_sync_allowed(dir.path()).await);
+        assert!(!dir.path().join("CLAUDE.md").exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(background_work)]
+    async fn corrupt_snooze_does_not_permanently_stop_scheduler() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(SNOOZE_FILE), "not json").unwrap();
+        assert!(snooze_status(dir.path()).await.is_err());
+        assert!(automatic_sync_allowed(dir.path()).await);
+        assert!(set_snooze(dir.path(), 0).await.unwrap().snoozed_until.is_none());
     }
 
     #[test]

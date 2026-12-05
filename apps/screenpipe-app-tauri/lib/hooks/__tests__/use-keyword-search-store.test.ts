@@ -58,6 +58,17 @@ describe("useKeywordSearchStore search scheduling", () => {
 	beforeEach(() => {
 		vi.mocked(localFetch).mockReset();
 		mocks.capture.mockReset();
+		// jsdom lacks the browser's AbortSignal.any implementation.
+		if (!AbortSignal.any) {
+			AbortSignal.any = (signals) => {
+				const controller = new AbortController();
+				for (const signal of signals) {
+					if (signal.aborted) controller.abort();
+					else signal.addEventListener("abort", () => controller.abort(), { once: true });
+				}
+				return controller.signal;
+			};
+		}
 		useKeywordSearchStore.getState().resetSearch();
 	});
 
@@ -229,6 +240,106 @@ describe("useKeywordSearchStore search scheduling", () => {
 
 		expect(useKeywordSearchStore.getState().searchQuery).toBe("new-query");
 		expect(useKeywordSearchStore.getState().searchResults.map((item) => item.frame_id)).toEqual([2]);
+	});
+
+	it.each([401, 500, "invalid JSON"])("settles secondary loading after %s", async (failure) => {
+		vi.mocked(localFetch).mockImplementation((input) => Promise.resolve(
+			String(input).startsWith("/search/keyword?") ? jsonResponse([])
+				: typeof failure === "number" ? new Response(null, { status: failure })
+					: new Response("not JSON"),
+		));
+		const outcome = await useKeywordSearchStore.getState().searchKeywords("term");
+		await waitFor(() => expect(useKeywordSearchStore.getState().isSearchingUiEvents).toBe(false));
+		expect(outcome).toEqual({ status: "applied", offset: 0 });
+	});
+
+	it("keeps secondary ownership during pagination and cancels it on reset", async () => {
+		const secondary = deferred<Response>();
+		let secondarySignal: AbortSignal | undefined;
+		vi.mocked(localFetch).mockImplementation((input, init) => {
+			if (String(input).startsWith("/search/keyword?")) return Promise.resolve(jsonResponse([]));
+			secondarySignal = init?.signal ?? undefined;
+			return secondary.promise;
+		});
+		await useKeywordSearchStore.getState().searchKeywords("term");
+		await useKeywordSearchStore.getState().searchKeywords("term", { offset: 24 });
+		expect(secondarySignal?.aborted).toBe(false);
+		expect(useKeywordSearchStore.getState().isSearchingUiEvents).toBe(true);
+		useKeywordSearchStore.getState().resetSearch();
+		expect(secondarySignal?.aborted).toBe(true);
+		secondary.resolve(jsonResponse({ data: [{ content: { id: 1, text_content: "old" } }] }));
+		await secondary.promise;
+		await waitFor(() => expect(useKeywordSearchStore.getState().isSearchingUiEvents).toBe(false));
+		expect(useKeywordSearchStore.getState().uiEventResults).toEqual([]);
+	});
+
+	it("applies secondary results after another page settles", async () => {
+		const secondary = deferred<Response>();
+		vi.mocked(localFetch).mockImplementation((input) => String(input).startsWith("/search/keyword?")
+			? Promise.resolve(jsonResponse([])) : secondary.promise);
+		await useKeywordSearchStore.getState().searchKeywords("term");
+		await useKeywordSearchStore.getState().searchKeywords("term", { offset: 24 });
+		secondary.resolve(jsonResponse({ data: [{ content: { id: 7, text_content: "term" } }] }));
+		await waitFor(() => expect(useKeywordSearchStore.getState().uiEventResults.map(e => e.id)).toEqual([7]));
+		expect(useKeywordSearchStore.getState().isSearchingUiEvents).toBe(false);
+	});
+
+	it("ignores concurrent pages without dropping the active page and retries failures", async () => {
+		const page = deferred<Response>();
+		vi.mocked(localFetch).mockResolvedValue(jsonResponse([]));
+		const options = { include_ui_events: false, limit: 24 };
+		expect(await useKeywordSearchStore.getState().searchKeywords("term", options)).toEqual({ status: "applied", offset: 0 });
+		vi.mocked(localFetch).mockReturnValueOnce(page.promise);
+		const active = useKeywordSearchStore.getState().searchKeywords("term", { ...options, offset: 24 });
+		expect(await useKeywordSearchStore.getState().searchKeywords("term", { ...options, offset: 48 })).toEqual({ status: "ignored", offset: 48 });
+		page.resolve(new Response(null, { status: 500 }));
+		expect(await active).toEqual({ status: "failed", offset: 24 });
+		vi.mocked(localFetch).mockResolvedValueOnce(jsonResponse([]));
+		expect(await useKeywordSearchStore.getState().searchKeywords("term", { ...options, offset: 24 })).toEqual({ status: "applied", offset: 24 });
+	});
+
+	it("cancels owned flags immediately and ignores a late successful response", async () => {
+		const pending = deferred<Response>();
+		vi.mocked(localFetch).mockReturnValue(pending.promise);
+		const controller = new AbortController();
+		const result = useKeywordSearchStore.getState().searchKeywords("term", {}, controller.signal);
+		controller.abort();
+		expect(useKeywordSearchStore.getState().isSearching).toBe(false);
+		pending.resolve(jsonResponse([]));
+		expect(await result).toEqual({ status: "aborted", offset: 0 });
+		expect(useKeywordSearchStore.getState().searchQuery).toBe("");
+	});
+
+	it("aborts a pending secondary on replacement without clearing the new owner's loading", async () => {
+		const secondary = deferred<Response>();
+		const replacement = deferred<Response>();
+		let secondarySignal: AbortSignal | undefined;
+		vi.mocked(localFetch).mockImplementation((input, init) => {
+			if (String(input).includes("query=new")) return replacement.promise;
+			if (String(input).startsWith("/search/keyword?")) return Promise.resolve(jsonResponse([]));
+			secondarySignal = init?.signal ?? undefined;
+			return secondary.promise;
+		});
+		await useKeywordSearchStore.getState().searchKeywords("old");
+		const next = useKeywordSearchStore.getState().searchKeywords("new", { include_ui_events: false });
+		expect(secondarySignal?.aborted).toBe(true);
+		secondary.resolve(jsonResponse({ data: [{ content: { id: 7, text_content: "old" } }] }));
+		await secondary.promise;
+		expect(useKeywordSearchStore.getState().isSearching).toBe(true);
+		replacement.resolve(jsonResponse([]));
+		await next;
+		expect(useKeywordSearchStore.getState().uiEventResults).toEqual([]);
+	});
+
+	it("includes secondary opt-out in deduplication and never dispatches input for screen-only", async () => {
+		vi.mocked(localFetch).mockImplementation((input) => Promise.resolve(jsonResponse(
+			String(input).startsWith("/search/keyword?") ? [] : { data: [] },
+		)));
+		await useKeywordSearchStore.getState().searchKeywords("term", { include_ui_events: false });
+		expect(vi.mocked(localFetch).mock.calls.map(([url]) => String(url).split("?")[0])).toEqual(["/search/keyword"]);
+		expect(await useKeywordSearchStore.getState().searchKeywords("term", { include_ui_events: false })).toEqual({ status: "ignored", offset: 0 });
+		await useKeywordSearchStore.getState().searchKeywords("term", { include_ui_events: true });
+		await waitFor(() => expect(vi.mocked(localFetch).mock.calls.map(([url]) => String(url).split("?")[0])).toEqual(["/search/keyword", "/search/keyword", "/search"]));
 	});
 
 	it("keeps an OCR candidate whose visible text matches a fuzzy prefix", async () => {

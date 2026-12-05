@@ -2,6 +2,8 @@
 # https://screenpipe.com
 name: Personal Windows build
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -58,7 +60,7 @@ jobs:
           ./.github/scripts/setup-vulkan-windows.ps1 -Architecture x64 -InstallSdk
           ./.github/scripts/personal-windows-prerequisites.ps1
       - name: Validate build support
-        run: bun test .github/scripts/personal-windows-build.test.ts apps/screenpipe-app-tauri/scripts/native-build-queue.test.ts apps/screenpipe-app-tauri/scripts/native_dependency_cache.test.js
+        run: bun test .github/scripts/personal-windows-build.test.ts .github/scripts/verify-personal-artifact.test.ts .github/scripts/personal-release.test.ts apps/screenpipe-app-tauri/scripts/personal-installer.test.ts apps/screenpipe-app-tauri/scripts/native-build-queue.test.ts apps/screenpipe-app-tauri/scripts/native_dependency_cache.test.js
       - name: Frontend tests
         working-directory: apps/screenpipe-app-tauri
         run: bun run test
@@ -68,11 +70,11 @@ jobs:
           # libsamplerate-sys expects the MSVC library under build/<profile>.
           CMAKE_GENERATOR: 'Ninja Multi-Config'
         run: bun run test:tauri
-      - name: Build personal debug-dev app through supported queue
+      - name: Build personal release installer through supported queue
         working-directory: apps/screenpipe-app-tauri
         env:
           CMAKE_GENERATOR: 'Ninja Multi-Config'
-        run: bun run build:tauri:dev
+        run: bun run build:personal-installer
       - name: Stage runtime and source manifest
         run: bun .github/scripts/personal-windows-artifact.ts
       - uses: actions/upload-artifact@v4

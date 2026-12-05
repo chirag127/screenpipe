@@ -63,6 +63,8 @@ export const searchIndex: SettingsField[] = [
   ...audioSearchIndex,
   ...screenSearchIndex,
 ];
+import { ResourceHealthSection } from "./resource-health";
+import { RecordingEvidenceSection } from "./recording-evidence";
 import { RecordingDetailCard } from "./recording-detail-card";
 import { ScreenshotFrameRateCard } from "./screenshot-frame-rate-card";
 import { LockedSetting, ManagedSwitch } from "@/components/enterprise-locked-setting";
@@ -2740,6 +2742,9 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
           ? ui("Audio capture, transcription, and meeting notes")
           : ui("Screen capture quality, monitors, and power")}
       </p>
+
+      {section === "screen" && <ResourceHealthSection />}
+      <RecordingEvidenceSection />
 
       <div className="flex items-center justify-end">
           {hasUnsavedChanges && (

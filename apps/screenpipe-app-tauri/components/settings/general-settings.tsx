@@ -52,6 +52,7 @@ import { getRemoteAutoUpdatePolicy } from "@/lib/desktop-remote-control";
 import { useEnterpriseBuildStatus } from "@/lib/hooks/use-is-enterprise-build";
 import { useExperimentalFeaturesEnabled } from "@/lib/experimental-features";
 import { msg } from "gt-react";
+import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
 
 
 export default function GeneralSettings() {
@@ -93,6 +94,7 @@ export default function GeneralSettings() {
   };
 
   const handleCheckForUpdates = async () => {
+    if (PERSONAL_LOCAL_BUILD) return;
     setIsCheckingForUpdate(true);
     try {
       const pendingRes = await commands.getPendingUpdate();
@@ -286,7 +288,9 @@ export default function GeneralSettings() {
                   <div>
                     <h3 className="text-sm font-medium text-foreground">Auto-update</h3>
                     <p className="text-xs text-muted-foreground">
-                      {autoUpdateForcedByRemote
+                      {PERSONAL_LOCAL_BUILD
+                        ? gt("Disabled in this personal build. Maintain the app manually from reviewed source.")
+                        : autoUpdateForcedByRemote
                         ? gt("Required temporarily so this installation receives reliability fixes.")
                         : gt("Restart automatically when an update is downloaded. Off: a \"restart to update\" banner appears instead.")}
                     </p>
@@ -294,8 +298,8 @@ export default function GeneralSettings() {
                 </div>
                 <Switch
                   id="auto-update-toggle"
-                  checked={settings?.autoUpdate ?? true}
-                  disabled={autoUpdateForcedByRemote}
+                  checked={!PERSONAL_LOCAL_BUILD && (settings?.autoUpdate ?? true)}
+                  disabled={PERSONAL_LOCAL_BUILD || autoUpdateForcedByRemote}
                   onCheckedChange={(checked) =>
                     handleSettingsChange({ autoUpdate: checked })
                   }
@@ -355,7 +359,7 @@ export default function GeneralSettings() {
                   variant="outline"
                   size="sm"
                   onClick={handleCheckForUpdates}
-                  disabled={isCheckingForUpdate}
+                  disabled={PERSONAL_LOCAL_BUILD || isCheckingForUpdate}
                   className="ml-4 h-8"
                 >
                   {isCheckingForUpdate ? gt("Checking...") : gt("Check now")}
@@ -400,12 +404,15 @@ export default function GeneralSettings() {
                 <RefreshCw className="h-4 w-4 text-muted-foreground shrink-0" />
                 <div>
                   <h3 className="text-sm font-medium text-foreground">Auto-update scheduled tasks</h3>
-                  <p className="text-xs text-muted-foreground">Keep tasks you installed from the Store up to date, unless you&apos;ve edited them</p>
+                  <p className="text-xs text-muted-foreground">{PERSONAL_LOCAL_BUILD
+                    ? gt("Disabled in this personal build. Maintain task templates manually after reviewing changes.")
+                    : gt("Keep tasks you installed from the Store up to date, unless you've edited them")}</p>
                 </div>
               </div>
               <Switch
                 id="auto-update-pipes-toggle"
-                checked={settings?.autoUpdatePipes ?? true}
+                checked={!PERSONAL_LOCAL_BUILD && (settings?.autoUpdatePipes ?? true)}
+                disabled={PERSONAL_LOCAL_BUILD}
                 onCheckedChange={(checked) =>
                   handleSettingsChange({ autoUpdatePipes: checked })
                 }

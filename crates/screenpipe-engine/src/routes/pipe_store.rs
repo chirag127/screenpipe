@@ -231,6 +231,12 @@ async fn pipe_store_install_with_base(
 ) -> Json<Value> {
     let client = &*REGISTRY_CLIENT;
 
+    // Reject replacements before contacting the registry. The manager checks
+    // again at install time and publishes new files without clobbering a race.
+    if let Err(error) = pm.lock().await.ensure_store_install_allowed(&body.slug) {
+        return Json(crate::pipes_api::pipe_setup_failure("install", &error));
+    }
+
     // 1. Fetch pipe detail from registry to get source_md
     let detail_url = format!("{}/api/pipes/store/{}", base, body.slug);
     let detail = match client.get(&detail_url).send().await {
@@ -326,6 +332,11 @@ async fn pipe_store_update_with_base(
     body: StoreInstallRequest,
     base: String,
 ) -> Response {
+    if !pm.lock().await.template_updates_enabled() {
+        return (StatusCode::FORBIDDEN, Json(json!({
+            "error": "Task template updates are disabled by this build; maintain templates manually."
+        }))).into_response();
+    }
     let client = &*REGISTRY_CLIENT;
 
     // 1. Fetch latest from registry
@@ -386,6 +397,9 @@ async fn pipe_store_update_with_base(
 /// Returns a map of slug -> latest_version for pipes that have updates.
 pub async fn pipe_store_check_updates(State(pm): State<SharedPipeManager>) -> Json<Value> {
     let mgr = pm.lock().await;
+    if !mgr.template_updates_enabled() {
+        return Json(json!({ "data": [], "disabled": true }));
+    }
     let pipes = mgr.list_pipes().await;
     drop(mgr);
 
@@ -438,6 +452,11 @@ pub async fn pipe_store_check_updates(State(pm): State<SharedPipeManager>) -> Js
 ///
 /// Uses a static flag to prevent concurrent auto-update requests from duplicating work.
 pub async fn pipe_store_auto_update(State(pm): State<SharedPipeManager>) -> Json<Value> {
+    if !pm.lock().await.template_updates_enabled() {
+        return Json(json!({
+            "auto_updated": [], "skipped_modified": [], "errors": [], "disabled": true
+        }));
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     static AUTO_UPDATING: AtomicBool = AtomicBool::new(false);
 
@@ -599,6 +618,31 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
+    async fn disabled_template_policy_rejects_registry_requests_without_network_or_writes() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = screenpipe_core::pipes::PipeManager::new(
+            dir.path().join("pipes"), Default::default(), None, 3030,
+        );
+        manager.install_pipe_from_store("---\nschedule: manual\nenabled: true\n---\nOriginal", "test-task", 1).await.unwrap();
+        manager.set_template_updates_enabled(false);
+        let file = dir.path().join("pipes/test-task/pipe.md");
+        let before = std::fs::read(&file).unwrap();
+        let pm = std::sync::Arc::new(tokio::sync::Mutex::new(manager));
+        let response = pipe_store_update_with_base(pm.clone(), StoreInstallRequest { slug: "test-task".into() }, server.uri()).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let Json(install) = pipe_store_install_with_base(pm.clone(), StoreInstallRequest { slug: "test-task".into() }, server.uri()).await;
+        assert_ne!(install["success"], true);
+        assert!(install["error"].as_str().unwrap().contains("disabled"));
+        let Json(check) = pipe_store_check_updates(State(pm.clone())).await;
+        assert_eq!(check["disabled"], true);
+        let Json(auto) = pipe_store_auto_update(State(pm)).await;
+        assert_eq!(auto["disabled"], true);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(std::fs::read(file).unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn rejected_store_adoption_returns_failure_status_and_safe_cause() {
         let server = MockServer::start().await;
         let source_md = "---\nschedule: manual\nenabled: true\n---\nUpdated task.";
@@ -708,6 +752,8 @@ mod tests {
                 3030,
             ),
         ));
+        // Disabling template replacement must still permit a genuinely new install.
+        pm.lock().await.set_template_updates_enabled(false);
         let Json(body) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             pipe_store_install_with_base(

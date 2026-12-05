@@ -10,6 +10,7 @@ import {
 } from "@/lib/desktop-remote-control";
 
 const mocks = vi.hoisted(() => ({
+  personal: false,
   settings: {} as Record<string, unknown>,
   updateSettings: vi.fn(),
   isCapturePaused: vi.fn(),
@@ -28,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   } as { isEnterprise: boolean; resolved: boolean; error: boolean },
 }));
 
+vi.mock("@/lib/personal-local-build", () => ({ get PERSONAL_LOCAL_BUILD() { return mocks.personal; } }));
 vi.mock("@/lib/hooks/use-settings", () => ({
   useSettings: () => ({
     settings: mocks.settings,
@@ -75,6 +77,7 @@ import { DesktopRemoteControl } from "./desktop-remote-control";
 describe("DesktopRemoteControl", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.personal = false;
     mocks.settings = {
       platform: "macos",
       enableSemanticContext: true,
@@ -280,6 +283,16 @@ describe("DesktopRemoteControl", () => {
     expect(mocks.isCapturePaused).not.toHaveBeenCalled();
     expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
     expect(mocks.spawnScreenpipe).not.toHaveBeenCalled();
+  });
+
+  it("never enables personal-build updates through remote policy", async () => {
+    mocks.personal = true;
+    mocks.settings = { ...mocks.settings, autoUpdate: false };
+    mocks.payloads = { "auto-update-control": { forceEnabled: true } };
+    render(<DesktopRemoteControl enabled />);
+    await waitFor(() => expect(mocks.updateSettings).toHaveBeenCalledTimes(1));
+    expect(mocks.updateSettings.mock.calls[0][0]).not.toHaveProperty("autoUpdate");
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
   });
 
   it("never applies the remote auto-update override to Enterprise builds", async () => {
