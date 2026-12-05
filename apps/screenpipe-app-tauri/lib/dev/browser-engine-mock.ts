@@ -7,6 +7,7 @@ const mockOnboardingTasks = new Map([
   ["daily-email-summary", { enabled: false, preset: [] as string[] }],
   ["speaker-reconciliation", { enabled: false, preset: [] as string[] }],
 ]);
+let mockSyncSnoozedUntil: number | null = null;
 let mockLearningEnabled = false;
 let mockLearningPreset: string[] = [];
 
@@ -247,6 +248,20 @@ export function mockLocalApiResponse(
     pagination: { limit: 100, offset: 0, total: 0 },
   };
 
+  if (url.pathname === "/resources/health") {
+    const state = typeof window === "undefined" ? "current" : new URLSearchParams(window.location.search).get("resourceState") ?? "current";
+    const sampled = state === "current" || state === "stale";
+    return Response.json({ state, sample_age_seconds: sampled ? (state === "stale" ? 120 : 12) : null, process_tree_cpu_percent: sampled ? 125.5 : null, process_tree_rss_gib: sampled ? 1.25 : null, available_ram_gib: sampled ? 8 : null });
+  }
+  if (url.pathname === "/memories/external-sync/snooze") {
+    if (method === "POST") {
+      const seconds = parseJsonBody(init).seconds;
+      if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 0 || seconds > 86400) return Response.json({ error: "Invalid duration" }, { status: 400 });
+      mockSyncSnoozedUntil = seconds === 0 ? null : Math.floor(Date.now() / 1000) + seconds;
+    }
+    if (mockSyncSnoozedUntil !== null && mockSyncSnoozedUntil <= Date.now() / 1000) mockSyncSnoozedUntil = null;
+    return Response.json({ snoozed_until: mockSyncSnoozedUntil });
+  }
   if (url.pathname === "/privacy/status") {
     const state = typeof window === "undefined" ? "processing" : new URLSearchParams(window.location.search).get("privacyState") ?? "processing";
     if (state === "unavailable") return Response.json({ error: "synthetic unavailable" }, { status: 503 });

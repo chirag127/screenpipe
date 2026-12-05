@@ -11,6 +11,7 @@ import { commands } from "@/lib/utils/tauri";
 import { useSettings, type Settings } from "@/lib/hooks/use-settings";
 import { isPrimaryWindow } from "@/lib/utils/is-primary-window";
 import { useEnterpriseBuildStatus } from "@/lib/hooks/use-is-enterprise-build";
+import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
 import {
   buildDesktopRemoteControlPatch,
   readDesktopRemotePolicySnapshot,
@@ -68,7 +69,7 @@ export function DesktopRemoteControl({ enabled }: { enabled: boolean }) {
   const { settings, updateSettings, isSettingsLoaded } = useSettings();
   const enterpriseBuild = useEnterpriseBuildStatus();
   const allowRemoteAutoUpdate =
-    enterpriseBuild.resolved && !enterpriseBuild.isEnterprise;
+    !PERSONAL_LOCAL_BUILD && enterpriseBuild.resolved && !enterpriseBuild.isEnterprise;
   const settingsRef = useRef(settings);
   const updateSettingsRef = useRef(updateSettings);
   const reconcileRef = useRef<Promise<void>>(Promise.resolve());

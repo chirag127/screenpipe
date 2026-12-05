@@ -48,6 +48,37 @@ export interface UiEventResult {
 	window_title: string | null;
 }
 
+export type KeywordSearchOutcome = {
+	status: "applied" | "ignored" | "failed" | "aborted";
+	offset: number;
+};
+
+export interface InputSearchOptions {
+	start_time?: Date;
+	end_time?: Date;
+}
+
+export async function fetchInputSearch(
+	query: string,
+	options: InputSearchOptions,
+	signal: AbortSignal,
+): Promise<UiEventResult[]> {
+	const params = new URLSearchParams({ content_type: "input", q: query, limit: "20", offset: "0" });
+	if (options.start_time) params.set("start_time", options.start_time.toISOString());
+	if (options.end_time) params.set("end_time", options.end_time.toISOString());
+	const response = await localFetch(`/search?${params}`, { signal });
+	if (!response.ok) throw new Error("Input search request failed");
+	const data = await response.json();
+	return (data.data || []).map((item: { content?: Partial<UiEventResult> }) => ({
+		id: item.content?.id ?? 0,
+		timestamp: item.content?.timestamp || "",
+		event_type: item.content?.event_type || "",
+		text_content: item.content?.text_content ?? null,
+		app_name: item.content?.app_name ?? null,
+		window_title: item.content?.window_title ?? null,
+	})).filter((event: UiEventResult) => event.text_content?.trim());
+}
+
 export interface SearchRequest {
 	query: string;
 	params: {
@@ -58,6 +89,8 @@ export interface SearchRequest {
 		fuzzy_match?: boolean;
 		order?: "ascending" | "descending";
 		app_names?: string[];
+		include_context?: boolean;
+		include_ui_events?: boolean;
 	};
 }
 
@@ -82,6 +115,7 @@ export interface KeywordSearchState {
 			limit?: number;
 			offset?: number;
 			include_context?: boolean;
+			include_ui_events?: boolean;
 			start_time?: Date;
 			end_time?: Date;
 			fuzzy_match?: boolean;
@@ -92,7 +126,7 @@ export interface KeywordSearchState {
 			analytics_session_id?: string;
 		},
 		signal?: AbortSignal,
-	) => Promise<void>;
+	) => Promise<KeywordSearchOutcome>;
 	setCurrentResultIndex: (index: number) => void;
 	removeSearchResult: (frameId: number) => void;
 	prepareForReplacementSearch: (replacementQuery: string) => void;
@@ -193,6 +227,17 @@ export function narrowSearchMatchHighlights(
 	});
 }
 
+interface SearchGeneration {
+	key: string;
+	controller: AbortController;
+	page: symbol | null;
+	completedPages: Set<number>;
+}
+
+// Page requests are serialized within a generation. Secondary work belongs to
+// the generation, not the most recent page, and retains its own abort lifetime.
+let generation: SearchGeneration | null = null;
+
 export const useKeywordSearchStore = create<KeywordSearchState>((set, get) => ({
 	searchResults: [],
 	searchGroups: [],
@@ -209,11 +254,15 @@ export const useKeywordSearchStore = create<KeywordSearchState>((set, get) => ({
 	currentAbortController: null,
 
 	searchKeywords: async (query, options = {}, signal?: AbortSignal) => {
-		if (query.length === 0) return;
+		const offset = options.offset ?? offset_default;
+		const outcome = (status: KeywordSearchOutcome["status"]): KeywordSearchOutcome => ({ status, offset });
+		if (!query.trim()) return outcome("ignored");
+		if (signal?.aborted) return outcome("aborted");
 
 		const searchSignature = JSON.stringify({
 			query,
-			offset: options.offset || offset_default,
+			include_context: options.include_context ?? false,
+			include_ui_events: options.include_ui_events ?? true,
 			limit: options.limit,
 			start_time: options.start_time?.toISOString(),
 			end_time: options.end_time?.toISOString(),
@@ -222,31 +271,44 @@ export const useKeywordSearchStore = create<KeywordSearchState>((set, get) => ({
 			app_names: options.app_names ?? [],
 		});
 
-		const { lastRequest } = get();
-		if (
-			lastRequest &&
-			JSON.stringify({
-				query: lastRequest.query,
-				...lastRequest.params,
-			}) === searchSignature
-		) {
-			return;
+		const isInitialSearch = offset === 0;
+		if (generation?.key !== searchSignature || generation.controller.signal.aborted) {
+			// A stale page must not replace the current query or its filters.
+			if (!isInitialSearch) return outcome("ignored");
+			generation?.controller.abort();
+			generation = { key: searchSignature, controller: new AbortController(), page: null, completedPages: new Set() };
 		}
-
-		const { currentAbortController } = get();
-		if (currentAbortController) {
-			currentAbortController.abort();
-		}
-
+		const owner = generation;
+		if (owner.page || owner.completedPages.has(offset)) return outcome("ignored");
+		const page = Symbol();
+		owner.page = page;
 		const abortController = new AbortController();
-		set({ currentAbortController: abortController });
-
-		const combinedSignal = signal
-			? AbortSignal.any([signal, abortController.signal])
-			: abortController.signal;
-
+		const abort = () => abortController.abort();
+		owner.controller.signal.addEventListener("abort", abort, { once: true });
+		signal?.addEventListener("abort", abort, { once: true });
+		const combinedSignal = abortController.signal;
+		const ownsGeneration = () => generation === owner;
+		const ownsPage = () => ownsGeneration() && owner.page === page;
+		const cancelledOutcome = () => outcome(ownsGeneration() || generation === null ? "aborted" : "ignored");
+		const settlePage = () => {
+			if (ownsPage()) {
+				owner.page = null;
+				set({ isSearching: false, activeRequestId: null });
+			}
+		};
+		const onAbort = () => {
+			settlePage();
+			if (ownsGeneration() && isInitialSearch) set({ isSearchingUiEvents: false });
+		};
+		combinedSignal.addEventListener("abort", onAbort, { once: true });
+		let secondary: Promise<void> | undefined;
+		const release = () => {
+			owner.controller.signal.removeEventListener("abort", abort);
+			signal?.removeEventListener("abort", abort);
+			combinedSignal.removeEventListener("abort", onAbort);
+		};
+		set({ currentAbortController: owner.controller });
 		const requestId = Math.random().toString(36).substring(7);
-		const isInitialSearch = !options.offset || options.offset === 0;
 		const analyticsStartedAt = Date.now();
 		// Never send query text, app names, or result content to analytics.
 		const analyticsProperties = {
@@ -351,47 +413,15 @@ export const useKeywordSearchStore = create<KeywordSearchState>((set, get) => ({
 			}
 
 			const loadUiEventsAfterKeyword = () => {
-				if (!isInitialSearch || get().activeRequestId !== requestId) return;
-
+				if (!isInitialSearch || options.include_ui_events === false || !ownsGeneration() || combinedSignal.aborted) return;
 				set({ isSearchingUiEvents: true });
-				const uiParams = new URLSearchParams({
-					content_type: "input",
-					q: query,
-					limit: "20",
-					offset: "0",
-				});
-				if (options.start_time) {
-					uiParams.append("start_time", options.start_time.toISOString());
-				}
-				if (options.end_time) {
-					uiParams.append("end_time", options.end_time.toISOString());
-				}
-
-				localFetch(`/search?${uiParams}`, {
-					signal: combinedSignal,
-				})
-					.then((resp) => (resp.ok ? resp.json() : null))
-					.then((data) => {
-						if (!data || get().activeRequestId !== requestId) return;
-						const items: UiEventResult[] = (data.data || [])
-							.map((item: any) => ({
-								id: item.content?.id ?? 0,
-								timestamp: item.content?.timestamp || "",
-								event_type: item.content?.event_type || "",
-								text_content: item.content?.text_content ?? null,
-								app_name: item.content?.app_name ?? null,
-								window_title: item.content?.window_title ?? null,
-							}))
-							.filter(
-								(e: UiEventResult) =>
-									e.text_content && e.text_content.trim().length > 0,
-							);
-						set({ uiEventResults: items, isSearchingUiEvents: false });
+				secondary = fetchInputSearch(query, options, combinedSignal)
+					.then((items) => {
+						if (ownsGeneration() && !combinedSignal.aborted) set({ uiEventResults: items });
 					})
-					.catch(() => {
-						if (get().activeRequestId === requestId) {
-							set({ isSearchingUiEvents: false });
-						}
+					.catch(() => { /* Secondary failures do not discard a keyword page. */ })
+					.finally(() => {
+						if (ownsGeneration()) set({ isSearchingUiEvents: false });
 					});
 			};
 
@@ -405,7 +435,8 @@ export const useKeywordSearchStore = create<KeywordSearchState>((set, get) => ({
 			}
 
 			const rawGroups: SearchMatchGroup[] = await response.json();
-			loadUiEventsAfterKeyword();
+			if (combinedSignal.aborted) return cancelledOutcome();
+			if (!ownsPage()) return outcome("ignored");
 			const pageGroups: SearchMatchGroup[] = rawGroups.flatMap((group) => {
 				const [representative] = narrowSearchMatchHighlights(
 					[group.representative],
@@ -464,22 +495,18 @@ export const useKeywordSearchStore = create<KeywordSearchState>((set, get) => ({
 					isSearching: false,
 					lastCandidatePageSize: rawGroups.length,
 					lastRequest: searchRequest,
-					currentAbortController: null,
 				});
+				owner.completedPages.add(offset);
+				loadUiEventsAfterKeyword();
+				return outcome("applied");
 			}
+			return cancelledOutcome();
 		} catch (error) {
-			if (error instanceof Error && error.name === "AbortError") {
-				if (get().activeRequestId === requestId) {
-					set({
-						activeRequestId: null,
-						isSearching: false,
-						currentAbortController: null,
-					});
-				}
-				return;
+			if (combinedSignal.aborted || (error instanceof Error && error.name === "AbortError")) {
+				return cancelledOutcome();
 			}
-
-			if (get().activeRequestId === requestId) {
+			if (!ownsPage()) return outcome("ignored");
+			if (ownsPage()) {
 				if (isInitialSearch) {
 					posthog.capture("search_ui_query_failed", {
 						...analyticsProperties,
@@ -491,9 +518,13 @@ export const useKeywordSearchStore = create<KeywordSearchState>((set, get) => ({
 				set({
 					error: error instanceof Error ? error.message : "Search failed",
 					isSearching: false,
-					currentAbortController: null,
 				});
 			}
+			return outcome("failed");
+		} finally {
+			settlePage();
+			if (secondary) void secondary.finally(release);
+			else release();
 		}
 	},
 
@@ -534,44 +565,13 @@ export const useKeywordSearchStore = create<KeywordSearchState>((set, get) => ({
 		});
 	},
 
-	prepareForReplacementSearch: (replacementQuery) => {
-		const { currentAbortController } = get();
-		currentAbortController?.abort();
-		const trimmedQuery = replacementQuery.trim();
-		const willRunKeywordSearch =
-			trimmedQuery.length >= 3 &&
-			!trimmedQuery.startsWith("#") &&
-			!trimmedQuery.startsWith("@");
-		if (!willRunKeywordSearch) {
-		}
-
-		// Clear the superseded epoch immediately, but keep frame reads alive until
-		// an eligible replacement keyword response identifies which frames it still
-		// needs. This lets consecutive queries share OCR for the same frame while
-		// the replacement search aborts different-frame work. Queries that cannot
-		// start keyword search cancel all frame work above.
-		set({
-			searchResults: [],
-			searchGroups: [],
-			uiEventResults: [],
-			isSearchingUiEvents: false,
-			currentResultIndex: -1,
-			isSearching: false,
-			searchQuery: "",
-			error: null,
-			lastCandidatePageSize: 0,
-			unavailableFrameIds: new Set(),
-			lastRequest: null,
-			activeRequestId: null,
-			currentAbortController: null,
-		});
+	prepareForReplacementSearch: (_replacementQuery) => {
+		get().resetSearch();
 	},
 
 	resetSearch: () => {
-		const { currentAbortController } = get();
-		if (currentAbortController) {
-			currentAbortController.abort();
-		}
+		generation?.controller.abort();
+		generation = null;
 
 		set({
 			searchResults: [],

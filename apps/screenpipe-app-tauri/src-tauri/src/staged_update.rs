@@ -163,6 +163,9 @@ pub fn staged_version() -> Option<String> {
 /// the exit path; a failure only means the app comes back on the current
 /// version and the checker re-stages later.
 pub fn install_staged_if_any(app: &tauri::AppHandle) -> bool {
+    if crate::personal_local_build() {
+        return false;
+    }
     if !crate::updates::staged_app_update_allowed(app) {
         if let Some(version) = staged_version() {
             crate::update_diagnostics::record(

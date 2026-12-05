@@ -14,6 +14,7 @@ import { useToast } from "@/components/ui/use-toast";
 import { cn } from "@/lib/utils";
 import { flushPendingSettingsWrites } from "@/lib/hooks/use-settings";
 import { useGT } from "gt-react";
+import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
 
 
 interface UpdateInfo {
@@ -124,6 +125,8 @@ export function UpdateBanner({ className, compact = false, variant = "default" }
       });
     }
   };
+
+  if (PERSONAL_LOCAL_BUILD) return null;
 
   // Show auth-required state — user needs to sign in to download updates
   if (authRequired) {
@@ -275,6 +278,7 @@ export function useUpdateListener() {
   const { setIsVisible, setUpdateInfo, setAuthRequired } = useUpdateBanner();
 
   useEffect(() => {
+    if (PERSONAL_LOCAL_BUILD) return;
     let unlistenAvailable: (() => void) | undefined;
     let unlistenAuth: (() => void) | undefined;
 

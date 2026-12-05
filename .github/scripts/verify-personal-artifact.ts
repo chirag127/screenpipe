@@ -4,7 +4,7 @@ import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 
-export function verifyPersonalArtifact(directory: string, sha: string, runId: string): void {
+export function verifyPersonalArtifact(directory: string, sha: string, runId: string, format?: 'nsis'): void {
   if (!/^[a-f0-9]{40}$/.test(sha) || !/^[1-9][0-9]*$/.test(runId)) {
     throw new Error('Exact source SHA and numeric successful run ID required');
   }
@@ -24,7 +24,10 @@ export function verifyPersonalArtifact(directory: string, sha: string, runId: st
   walk(directory);
   const manifest = JSON.parse(readFileSync(join(directory, 'source.json'), 'utf8'));
   if (manifest.sourceSha !== sha || String(manifest.runId) !== runId ||
-      manifest.personalLocalBuild !== true || manifest.profile !== 'debug-dev' || manifest.signed !== false) {
+      manifest.personalLocalBuild !== true || manifest.signed !== false ||
+      (format === 'nsis'
+        ? manifest.profile !== 'release' || manifest.format !== 'nsis' || manifest.installMode !== 'perMachine' || manifest.installer !== 'screenpipe-unsigned-x64-setup.exe'
+        : manifest.profile !== 'debug-dev')) {
     throw new Error('Artifact source/build identity mismatch');
   }
   const checked = new Set<string>();
@@ -42,14 +45,20 @@ export function verifyPersonalArtifact(directory: string, sha: string, runId: st
   }
   files.delete('SHA256SUMS');
   if (files.size !== checked.size) throw new Error('Unchecksummed artifact files');
-  for (const required of ['source.json', 'screenpipe-app.exe', 'bun.exe']) {
+  const requiredFiles = format === 'nsis'
+    ? ['source.json', 'screenpipe-unsigned-x64-setup.exe']
+    : ['source.json', 'screenpipe-app.exe', 'bun.exe'];
+  for (const required of requiredFiles) {
     if (!checked.has(required)) throw new Error(`Required artifact missing: ${required}`);
+  }
+  if (format === 'nsis' && (checked.size !== requiredFiles.length || readdirSync(directory).length !== 3)) {
+    throw new Error('Unexpected installer artifact entries');
   }
 }
 
 if (import.meta.main) {
-  const [directory, sha, runId] = process.argv.slice(2);
-  if (!directory || !sha || !runId) throw new Error('Usage: verify-personal-artifact.ts DIRECTORY SHA RUN_ID');
-  verifyPersonalArtifact(resolve(directory), sha, runId);
+  const [directory, sha, runId, format] = process.argv.slice(2);
+  if (!directory || !sha || !runId || (format !== undefined && format !== 'nsis')) throw new Error('Usage: verify-personal-artifact.ts DIRECTORY SHA RUN_ID [nsis]');
+  verifyPersonalArtifact(resolve(directory), sha, runId, format);
   console.log('Artifact identity and all file checksums verified; GitHub run success and target privacy must be checked separately.');
 }

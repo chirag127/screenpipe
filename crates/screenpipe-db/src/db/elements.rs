@@ -391,6 +391,10 @@ LIMIT ? OFFSET ?
 
     /// Select one matching frame per capture-device episode using lightweight
     /// metadata, then hydrate only those representatives with text and positions.
+    ///
+    /// Groups/pages cover at most the first 5,000 matching frames in the requested
+    /// app/time scope and timestamp/id order, not the entire matching history.
+    /// This bounded candidate window is not an exact-total API.
     #[allow(clippy::too_many_arguments)]
     pub async fn search_grouped_matches(
         &self,
@@ -404,56 +408,59 @@ LIMIT ? OFFSET ?
         app_names: Option<Vec<String>>,
     ) -> Result<Vec<SearchMatchGroup>, sqlx::Error> {
         self.consistent_read(|| {
-        let app_names = app_names.clone();
-        async move {
+            let app_names = app_names.clone();
+            async move {
+                let mut conditions = Vec::new();
+                let mut owned_conditions = Vec::new();
 
-        let mut conditions = Vec::new();
-        let mut owned_conditions = Vec::new();
+                if start_time.is_some() {
+                    conditions.push("f.timestamp >= ?");
+                }
+                if end_time.is_some() {
+                    conditions.push("f.timestamp <= ?");
+                }
 
-        if start_time.is_some() {
-            conditions.push("f.timestamp >= ?");
-        }
-        if end_time.is_some() {
-            conditions.push("f.timestamp <= ?");
-        }
+                if let Some(apps) = &app_names {
+                    if !apps.is_empty() {
+                        let placeholders = vec!["?"; apps.len()].join(",");
+                        let app_condition = format!("f.app_name IN ({})", placeholders);
+                        owned_conditions.push(app_condition);
+                        conditions.push(owned_conditions.last().unwrap().as_str());
+                    }
+                }
 
-        if let Some(apps) = &app_names {
-            if !apps.is_empty() {
-                let placeholders = vec!["?"; apps.len()].join(",");
-                let app_condition = format!("f.app_name IN ({})", placeholders);
-                owned_conditions.push(app_condition);
-                conditions.push(owned_conditions.last().unwrap().as_str());
-            }
-        }
+                // Match and scope in the same SELECT before the bounded candidate
+                // window. A global relevance cutoff can discard every scoped match.
+                let fts_join = if query.is_empty() {
+                    ""
+                } else {
+                    "JOIN frames_fts ON frames_fts.rowid = f.id"
+                };
+                let search_condition = if !query.is_empty() {
+                    let fts_match = if fuzzy_match {
+                        crate::text_normalizer::expand_search_query(query)
+                    } else {
+                        crate::text_normalizer::sanitize_fts5_query(query)
+                    };
+                    conditions.push("frames_fts MATCH ?");
+                    fts_match
+                } else {
+                    String::new()
+                };
 
-        // Use single frames_fts for text search
-        let search_condition = if !query.is_empty() {
-            let fts_match = if fuzzy_match {
-                crate::text_normalizer::expand_search_query(query)
-            } else {
-                crate::text_normalizer::sanitize_fts5_query(query)
-            };
-            conditions.push(
-                "f.id IN (SELECT rowid FROM frames_fts WHERE frames_fts MATCH ? ORDER BY rank LIMIT 5000)",
-            );
-            fts_match
-        } else {
-            String::new()
-        };
+                let where_clause = if conditions.is_empty() {
+                    "1=1".to_string()
+                } else {
+                    conditions.join(" AND ")
+                };
 
-        let where_clause = if conditions.is_empty() {
-            "1=1".to_string()
-        } else {
-            conditions.join(" AND ")
-        };
+                let order_dir = match order {
+                    Order::Ascending => "ASC",
+                    Order::Descending => "DESC",
+                };
 
-        let order_dir = match order {
-            Order::Ascending => "ASC",
-            Order::Descending => "DESC",
-        };
-
-        let sql = format!(
-            r#"
+                let sql = format!(
+                    r#"
 SELECT
     f.id,
     f.timestamp,
@@ -462,66 +469,69 @@ SELECT
     COALESCE(f.app_name, '') as app_name,
     COALESCE(f.window_name, '') as window_name
 FROM frames f
-WHERE {}
-ORDER BY f.timestamp {}
+{fts_join}
+WHERE {where_clause}
+ORDER BY f.timestamp {order_dir}, f.id {order_dir}
 LIMIT ?
-"#,
-            where_clause, order_dir
-        );
+"#
+                );
 
-        let mut query_builder = sqlx::query_as::<_, FrameRowLight>(sqlx::AssertSqlSafe(sql));
+                let mut query_builder =
+                    sqlx::query_as::<_, FrameRowLight>(sqlx::AssertSqlSafe(sql));
 
-        if let Some(start) = start_time {
-            query_builder = query_builder.bind(start);
-        }
-        if let Some(end) = end_time {
-            query_builder = query_builder.bind(end);
-        }
-
-        if let Some(apps) = app_names {
-            if !apps.is_empty() {
-                for app in apps {
-                    query_builder = query_builder.bind(app);
+                if let Some(start) = start_time {
+                    query_builder = query_builder.bind(start);
                 }
-            }
-        }
+                if let Some(end) = end_time {
+                    query_builder = query_builder.bind(end);
+                }
 
-        if !query.is_empty() {
-            query_builder = query_builder.bind(&search_condition);
-        }
+                if let Some(apps) = app_names {
+                    if !apps.is_empty() {
+                        for app in apps {
+                            query_builder = query_builder.bind(app);
+                        }
+                    }
+                }
 
-        query_builder = query_builder.bind(MAX_GROUPING_CANDIDATES as i64);
+                if !query.is_empty() {
+                    query_builder = query_builder.bind(&search_condition);
+                }
 
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
+                query_builder = query_builder.bind(MAX_GROUPING_CANDIDATES as i64);
 
-        let mut rows = query_builder.fetch(&self.pool);
-        let mut last_seen = HashMap::new();
-        let mut skipped = 0_u32;
-        let mut representatives = Vec::with_capacity(limit as usize);
-        while let Some(row) = rows.try_next().await? {
-            if !starts_search_episode(&row, &mut last_seen) {
-                continue;
-            }
-            if skipped < offset {
-                skipped += 1;
-                continue;
-            }
+                if limit == 0 {
+                    return Ok(Vec::new());
+                }
 
-            representatives.push(row);
-            if representatives.len() == limit as usize {
-                break;
-            }
-        }
-        drop(rows);
-        if representatives.is_empty() {
-            return Ok(Vec::new());
-        }
+                let mut connection = self.acquire_search_read().await?;
+                let mut rows = query_builder.fetch(&mut *connection);
+                let mut last_seen = HashMap::new();
+                let mut skipped = 0_u32;
+                let mut representatives =
+                    Vec::with_capacity(limit.min(MAX_GROUPING_CANDIDATES) as usize);
+                while let Some(row) = rows.try_next().await? {
+                    if !starts_search_episode(&row, &mut last_seen) {
+                        continue;
+                    }
+                    if skipped < offset {
+                        skipped += 1;
+                        continue;
+                    }
 
-        let placeholders = vec!["?"; representatives.len()].join(",");
-        let hydration_sql = format!(
-            r#"
+                    representatives.push(row);
+                    if representatives.len() == limit as usize {
+                        break;
+                    }
+                }
+                drop(rows);
+                if representatives.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                let placeholders = vec!["?"; representatives.len()].join(",");
+                let hydration_sql = format!(
+                    r#"
 SELECT
     f.id,
     f.timestamp,
@@ -535,35 +545,41 @@ SELECT
 FROM frames f
 WHERE f.id IN ({placeholders})
 "#
-        );
-        let mut hydration_query = sqlx::query_as::<_, FrameRow>(sqlx::AssertSqlSafe(hydration_sql));
-        for row in &representatives {
-            hydration_query = hydration_query.bind(row.id);
-        }
-
-        let mut hydrated = hydration_query.fetch_all(&mut *self.acquire_read().await?).await?;
-        self.hydrate_frame_rows(&mut hydrated).await?;
-        let mut matches_by_id: HashMap<i64, SearchMatch> = hydrated
-            .iter()
-            .filter_map(|row| search_match_from_row(row, query, fuzzy_match))
-            .map(|search_match| (search_match.frame_id, search_match))
-            .collect();
-
-        Ok(representatives
-            .into_iter()
-            .filter_map(|row| matches_by_id.remove(&row.id))
-            .map(|representative| {
-                let timestamp = representative.timestamp.to_rfc3339();
-                SearchMatchGroup {
-                    frame_ids: vec![representative.frame_id],
-                    group_size: 1,
-                    start_time: timestamp.clone(),
-                    end_time: timestamp,
-                    representative,
+                );
+                let mut hydration_query =
+                    sqlx::query_as::<_, FrameRow>(sqlx::AssertSqlSafe(hydration_sql));
+                for row in &representatives {
+                    hydration_query = hydration_query.bind(row.id);
                 }
-            })
-            .collect())
-        }}).await
+
+                let mut hydrated = hydration_query.fetch_all(&mut *connection).await?;
+                // Hybrid payload hydration borrows the same snapshot connection. Release
+                // this statement's guard before it tries to acquire that mutex again.
+                drop(connection);
+                self.hydrate_frame_rows(&mut hydrated).await?;
+                let mut matches_by_id: HashMap<i64, SearchMatch> = hydrated
+                    .iter()
+                    .filter_map(|row| search_match_from_row(row, query, fuzzy_match))
+                    .map(|search_match| (search_match.frame_id, search_match))
+                    .collect();
+
+                Ok(representatives
+                    .into_iter()
+                    .filter_map(|row| matches_by_id.remove(&row.id))
+                    .map(|representative| {
+                        let timestamp = representative.timestamp.to_rfc3339();
+                        SearchMatchGroup {
+                            frame_ids: vec![representative.frame_id],
+                            group_size: 1,
+                            start_time: timestamp.clone(),
+                            end_time: timestamp,
+                            representative,
+                        }
+                    })
+                    .collect())
+            }
+        })
+        .await
     }
 }
 

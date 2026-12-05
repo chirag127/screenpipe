@@ -176,6 +176,12 @@ describe("nextShareVersion", () => {
 describe("planTeamPipeSync", () => {
   const remote = { name: "daily-summary", raw_content: AUTHOR_PIPE, version: 2 };
 
+  it("build policy skips new and existing team templates without replacing content", () => {
+    const local = buildTeamCopy({ ...remote, version: 1 }, true);
+    expect(planTeamPipeSync(remote, local, false)).toEqual({ action: "skip", reason: "updates-disabled" });
+    expect(planTeamPipeSync(remote, null, false)).toEqual({ action: "skip", reason: "updates-disabled" });
+  });
+
   it("installs a disabled copy when nothing exists locally", () => {
     const plan = planTeamPipeSync(remote, null);
     expect(plan.action).toBe("install");

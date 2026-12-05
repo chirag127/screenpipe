@@ -62,7 +62,7 @@ const SKIP_FILES = new Set(['.DS_Store', 'tsconfig.tsbuildinfo'])
 
 // Env vars that change the emitted bundle (see next.config.mjs). Fold them into
 // the hash so toggling one invalidates the cache.
-const INPUT_ENV = ['SHIP_SOURCE_MAPS', 'NODE_ENV', 'SCREENPIPE_I18N_MODE']
+const INPUT_ENV = ['SHIP_SOURCE_MAPS', 'NODE_ENV', 'SCREENPIPE_I18N_MODE', 'SCREENPIPE_PERSONAL_LOCAL_BUILD']
 
 // Next inlines EVERY `NEXT_PUBLIC_*` var into the emitted chunks at build
 // time, so each one is a bundle input — enumerated dynamically because a

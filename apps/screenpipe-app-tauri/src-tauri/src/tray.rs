@@ -2350,8 +2350,8 @@ fn handle_menu_event(app_handle: &AppHandle, event: tauri::menu::MenuEvent) {
         "update_now" => {
             let app = app_handle.clone();
             let _ = app_handle.run_on_main_thread(move || {
-                // Enterprise: no in-app updates; do nothing even if handler fires
-                if is_enterprise_build(&app) {
+                // Build policy also applies if a stale menu event fires.
+                if crate::personal_local_build() || is_enterprise_build(&app) {
                     return;
                 }
                 // For source builds, show info dialog about updates

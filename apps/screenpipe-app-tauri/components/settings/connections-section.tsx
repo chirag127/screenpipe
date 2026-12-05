@@ -83,6 +83,7 @@ import { GrokBotPanel } from "./grokbot-panel";
 import { CloudAiPanel, CLOUD_AI_CONNECTIONS } from "./cloud-ai-panel";
 import { isGrokBotDetected, isGrokBotConnected } from "@/lib/grokbot-connection";
 import { CursorLogo } from "./tool-logos";
+import { ExternalSyncSnooze } from "./external-sync-snooze";
 
 // ---------------------------------------------------------------------------
 // Utility functions (unchanged)
@@ -4505,6 +4506,7 @@ export function ConnectionsSection({
   return (
     <div className="space-y-5">
       {!panelOnly && <>
+      <ExternalSyncSnooze />
       {/* Header: title + inline search */}
       <div className="flex items-center gap-3">
         <p className="flex-1 text-sm text-muted-foreground">Connect your apps</p>

@@ -3848,7 +3848,7 @@ pub(crate) mod tests {
         };
 
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         let server = wiremock::MockServer::start().await;
         let dir = TempDir::new().unwrap();
         let cfg = test_cfg(&dir, format!("{}/api/enterprise/ingest", server.uri()));
@@ -3968,7 +3968,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn strict_customer_storage_never_collects_remote_diagnostic_logs() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
@@ -4011,7 +4011,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn readable_customer_storage_keeps_remote_diagnostic_logs_available() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
@@ -4050,7 +4050,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn pin_failure_is_collected_without_uploading_recordings() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         std::env::set_var(
             "SCREENPIPE_ENTERPRISE_UPLOAD_MODE",
             "direct_upload_readable",
@@ -4168,7 +4168,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn support_log_delivery_reuses_the_redacted_bundle_after_interruption() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         let server = wiremock::MockServer::start().await;
         let dir = TempDir::new().unwrap();
         let ingest = format!("{}/api/enterprise/ingest", server.uri());
@@ -4242,7 +4242,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn local_write_only_policy_prevents_support_poll_and_collection() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         let server = wiremock::MockServer::start().await;
         let dir = TempDir::new().unwrap();
         let mut cfg = test_cfg(&dir, format!("{}/api/enterprise/ingest", server.uri()));
@@ -4268,7 +4268,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn log_requests_revoke_stale_readable_policy_and_recover_after_lookup_failure() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         let server = wiremock::MockServer::start().await;
         let dir = TempDir::new().unwrap();
         let mut cfg = test_cfg(&dir, format!("{}/api/enterprise/ingest", server.uri()));
@@ -5024,6 +5024,7 @@ pub(crate) mod tests {
     #[test]
     fn from_env_handles_all_cases() {
         let _env_guard = ENV_LOCK.lock().unwrap();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_guard);
         // Snapshot prior env so we don't leak state into other tests.
         let prior_license = std::env::var("SCREENPIPE_ENTERPRISE_LICENSE_KEY").ok();
         let prior_url = std::env::var("SCREENPIPE_ENTERPRISE_INGEST_URL").ok();
@@ -5353,7 +5354,7 @@ pub(crate) mod tests {
     // Also run through the real collected/redacted support upload in
     // diagnostic_logs' tests, rather than the isolated target's collector stub.
     pub(crate) async fn check_parsed_backlog_restart(logs: &std::path::Path) -> String {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock().unwrap();
         let _guard = crate::enterprise_policy::sync_streams_test_lock();
         let _restore = RestoreDefaultSyncStreams;
         crate::enterprise_policy::set_sync_streams(
@@ -5366,7 +5367,7 @@ pub(crate) mod tests {
             "off".into(),
             "off".into(),
         );
-        let _mode = UploadModeEnvGuard::clear();
+        let _mode = UploadModeEnvGuard::clear(&_env_lock);
         let dir = TempDir::new().unwrap();
         let local = parsed_database(dir.path(), 201, true).await;
         let server = wiremock::MockServer::start().await;
@@ -5625,8 +5626,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn protected_replay_waits_for_late_completion_and_resumes_its_own_cursor() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
         let _guard = crate::enterprise_policy::sync_streams_test_lock();
-        let _mode = UploadModeEnvGuard::clear();
+        let _mode = UploadModeEnvGuard::clear(&_env_lock);
         crate::enterprise_policy::set_sync_streams(
             true,
             false,
@@ -5706,8 +5708,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn privacy_upload_e2e_waits_retries_resumes_late_completion_and_revokes_before_send() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
         let _guard = crate::enterprise_policy::sync_streams_test_lock();
-        let _mode = UploadModeEnvGuard::clear();
+        let _mode = UploadModeEnvGuard::clear(&_env_lock);
         crate::enterprise_policy::set_sync_streams(
             true,
             false,
@@ -6368,40 +6371,83 @@ pub(crate) mod tests {
         assert!(!streams.activities && !streams.starred);
     }
 
-    struct UploadModeEnvGuard(Option<String>, Option<String>);
+    #[test]
+    fn upload_mode_environment_restores_existing_destination_settings() {
+        let lock = ENV_LOCK.lock().unwrap();
+        let _outer = UploadModeEnvGuard::clear(&lock);
+        std::env::set_var(
+            "SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS",
+            "existing.example",
+        );
+        std::env::set_var(
+            "SCREENPIPE_ENTERPRISE_UPLOAD_DESTINATION_HOST",
+            "legacy.example",
+        );
+        std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED", "1");
+        {
+            let _inner = UploadModeEnvGuard::clear(&lock);
+            assert!(enterprise_upload::pinned_hosts_from_env().is_empty());
+            assert!(enterprise_upload::check_pinned_upload_destination().is_err());
+        }
+        assert_eq!(
+            std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS").unwrap(),
+            "existing.example"
+        );
+        assert_eq!(
+            std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_DESTINATION_HOST").unwrap(),
+            "legacy.example"
+        );
+        assert_eq!(
+            std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED").unwrap(),
+            "1"
+        );
+    }
 
-    impl UploadModeEnvGuard {
-        fn clear() -> Self {
-            let prior = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE").ok();
-            std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE");
-            Self(prior, None)
+    struct UploadModeEnvGuard<'a> {
+        prior: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        // Require callers to hold ENV_LOCK until restoration, including across awaits.
+        _lock: &'a std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl<'a> UploadModeEnvGuard<'a> {
+        fn clear(lock: &'a std::sync::MutexGuard<'static, ()>) -> Self {
+            let names = [
+                "SCREENPIPE_ENTERPRISE_UPLOAD_MODE",
+                "SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS",
+                "SCREENPIPE_ENTERPRISE_UPLOAD_DESTINATION_HOST",
+                "SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED",
+                "SCREENPIPE_ENTERPRISE_UPLOAD_TICKET_URL",
+                "SCREENPIPE_ENTERPRISE_UPLOAD_COMPLETE_URL",
+            ];
+            let prior = names
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+            for name in names {
+                std::env::remove_var(name);
+            }
+            Self { prior, _lock: lock }
         }
 
         /// Like `clear`, but also deploys a destination pin for tests using
         /// an explicit MDM upload-mode override.
-        fn pin() -> Self {
-            let prior = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE").ok();
-            std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE");
-            let prior_pin = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS").ok();
+        fn pin(lock: &'a std::sync::MutexGuard<'static, ()>) -> Self {
+            let guard = Self::clear(lock);
             std::env::set_var(
                 "SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS",
                 "storage.customer.example.com",
             );
-            Self(prior, prior_pin)
+            guard
         }
     }
 
-    impl Drop for UploadModeEnvGuard {
+    impl Drop for UploadModeEnvGuard<'_> {
         fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE", value),
-                None => std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE"),
-            }
-            match self.1.take() {
-                Some(value) => {
-                    std::env::set_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS", value)
+            for (name, value) in &self.prior {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
                 }
-                None => std::env::remove_var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS"),
             }
         }
     }
@@ -6735,7 +6781,7 @@ pub(crate) mod tests {
         cause: Option<&str>,
     ) -> String {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::path(
             "/api/enterprise/storage-binding/mode",
@@ -6925,7 +6971,7 @@ pub(crate) mod tests {
     async fn sync_diagnostic_reports_failed_tick_independently_and_retries_after_restart() {
         let _env_lock = ENV_LOCK.lock().unwrap();
         let _policy_guard = crate::enterprise_policy::sync_streams_test_lock();
-        let _mode_env = UploadModeEnvGuard::pin();
+        let _mode_env = UploadModeEnvGuard::pin(&_env_lock);
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
@@ -7205,7 +7251,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn mode_auth_rejection_recovers_before_local_reads_and_uploads() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         let server = wiremock::MockServer::start().await;
         let mode_path = "/api/enterprise/storage-binding/mode";
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -7270,7 +7316,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn resolved_mode_upload_rejection_rotates_and_retries_same_tick() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         let server = wiremock::MockServer::start().await;
         let mode_path = "/api/enterprise/storage-binding/mode";
         for key in ["stale-key", "current-key"] {
@@ -7327,7 +7373,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn signed_out_stale_key_stays_blocked_and_reports_auth_rejection() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
@@ -7365,7 +7411,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn server_mode_resolution_covers_hosted_and_both_direct_modes() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         for (desired_mode, expected_label) in [
             ("hosted_ingest", "hosted_ingest"),
             ("direct_upload_readable", "direct_readable"),
@@ -7393,7 +7439,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn explicit_mdm_mode_resolves_without_calling_the_control_plane() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::pin();
+        let _mode_env = UploadModeEnvGuard::pin(&_env_lock);
         std::env::set_var(
             "SCREENPIPE_ENTERPRISE_UPLOAD_MODE",
             "direct_upload_write_only",
@@ -7414,7 +7460,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn mode_failures_preserve_fresh_start_block() {
         let _env_lock = ENV_LOCK.lock().unwrap();
-        let _mode_env = UploadModeEnvGuard::clear();
+        let _mode_env = UploadModeEnvGuard::clear(&_env_lock);
         for response in [
             wiremock::ResponseTemplate::new(503),
             wiremock::ResponseTemplate::new(200)

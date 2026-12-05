@@ -4,7 +4,38 @@ import { test, expect } from 'bun:test';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { stageArtifact, sha256 } from './personal-windows-artifact';
+import { stageArtifact, stageInstaller, sha256 } from './personal-windows-artifact';
+import { verifyPersonalArtifact } from './verify-personal-artifact';
+
+test('stages only one release installer and verifies its exact build identity', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'personal-installer-'));
+  const bundle = join(repo, 'apps/screenpipe-app-tauri/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis');
+  try {
+    mkdirSync(bundle, { recursive: true });
+    writeFileSync(join(bundle, 'screenpipe_2.7.203_x64-setup.exe'), 'installer');
+    stageInstaller(repo, 'a'.repeat(40), '123');
+    const output = join(repo, 'personal-windows-artifact');
+    expect(() => verifyPersonalArtifact(output, 'a'.repeat(40), '123', 'nsis')).not.toThrow();
+    const manifest = JSON.parse(readFileSync(join(output, 'source.json'), 'utf8'));
+    expect(manifest).toMatchObject({ profile: 'release', format: 'nsis', installMode: 'perMachine', signed: false, runAttempt: 1 });
+    expect(readFileSync(join(output, 'screenpipe-unsigned-x64-setup.exe'), 'utf8')).toBe('installer');
+    writeFileSync(join(output, 'secret.env'), 'do not ship');
+    expect(() => verifyPersonalArtifact(output, 'a'.repeat(40), '123', 'nsis')).toThrow();
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('refuses missing and ambiguous installer output or invalid run identity', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'personal-installer-'));
+  const bundle = join(repo, 'apps/screenpipe-app-tauri/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis');
+  try {
+    expect(() => stageInstaller(repo, 'a'.repeat(40), '0')).toThrow('run ID');
+    mkdirSync(bundle, { recursive: true });
+    expect(() => stageInstaller(repo, 'a'.repeat(40), '123')).toThrow('exactly one');
+    writeFileSync(join(bundle, 'one.exe'), 'one');
+    writeFileSync(join(bundle, 'two.exe'), 'two');
+    expect(() => stageInstaller(repo, 'a'.repeat(40), '123')).toThrow('exactly one');
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});
 
 test('stages runtime resources and checksums every artifact with exact source identity', () => {
   const repo = mkdtempSync(join(tmpdir(), 'personal-build-'));
@@ -56,9 +87,10 @@ test('debug-dev aligns the KNF build script with the release C++ runtime without
   expect(section('profile.debug-dev.build-override')).not.toMatch(/^debug-assertions\s*=\s*false/m);
 });
 
-test('workflow is manual fork-only, read-only, queued and never publishes releases', () => {
+test('workflow automatically builds main in the fork with read-only queued build permissions', () => {
   const workflow = Bun.YAML.parse(readFileSync(resolve(import.meta.dir, '../workflows/personal-windows-build.yml'), 'utf8')) as any;
-  expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch']);
+  expect(workflow.on.push.branches).toEqual(['main']);
+  expect(workflow.on.workflow_dispatch).toBeDefined();
   expect(workflow.permissions).toEqual({ contents: 'read' });
   const job = workflow.jobs.build;
   expect(job.if).toContain("github.repository == 'chirag127/screenpipe'");
@@ -70,8 +102,8 @@ test('workflow is manual fork-only, read-only, queued and never publishes releas
   expect(job.steps.some((s: any) => s.uses === 'mozilla-actions/sccache-action@v0.0.9')).toBe(true);
   const commands = job.steps.map((s: any) => s.run ?? '').join('\n');
   expect(commands).toContain('bun run test:tauri');
-  expect(commands).toContain('bun run build:tauri:dev');
-  for (const command of ['bun run test:tauri', 'bun run build:tauri:dev']) {
+  expect(commands).toContain('bun run build:personal-installer');
+  for (const command of ['bun run test:tauri', 'bun run build:personal-installer']) {
     expect(job.steps.find((s: any) => s.run === command).env.CMAKE_GENERATOR).toBe('Ninja Multi-Config');
   }
   expect(commands).not.toMatch(/cargo build|cargo test|gh release|git push|latest\.json/);

@@ -1511,6 +1511,7 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
         config.pii_removal_scope,
         config.video_quality.clone(),
     );
+    server.resource_health = Some(resource_reporter.local_health.clone());
     server.diagnostic_shutdown = resource_reporter.shutdown_handle();
     server.vision_metrics = vision_metrics;
     server.audio_metrics = audio_manager.metrics.clone();

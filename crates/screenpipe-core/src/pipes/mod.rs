@@ -3074,6 +3074,8 @@ pub struct PipeManager {
     /// Optional cap on installed user pipes. Only the exact templates bundled
     /// with the app are exempt. `None` keeps the historical unlimited behavior.
     max_non_template_pipes: Option<usize>,
+    /// Host build policy; independent of persisted task preferences.
+    template_updates_enabled: bool,
     /// Timestamp of last reload_pipes() disk scan, for debouncing.
     last_reload: Arc<Mutex<Instant>>,
     /// Optional token registry for server-side permission enforcement.
@@ -3143,6 +3145,7 @@ impl PipeManager {
             store,
             api_port,
             max_non_template_pipes: None,
+            template_updates_enabled: true,
             last_reload: Arc::new(Mutex::new(
                 Instant::now()
                     .checked_sub(std::time::Duration::from_secs(10))
@@ -3182,6 +3185,7 @@ impl PipeManager {
             store: self.store.clone(),
             api_port: self.api_port,
             max_non_template_pipes: self.max_non_template_pipes,
+            template_updates_enabled: self.template_updates_enabled,
             last_reload: self.last_reload.clone(),
             token_registry: self.token_registry.clone(),
             mcp_session_access: self.mcp_session_access.clone(),
@@ -3222,6 +3226,16 @@ impl PipeManager {
         }
         self.max_non_template_pipes = limit;
         true
+    }
+
+    /// Host policy for registry refreshes and automatic bundled-template migrations.
+    /// Does not affect loading, scheduling, or running installed tasks.
+    pub fn set_template_updates_enabled(&mut self, enabled: bool) {
+        self.template_updates_enabled = enabled;
+    }
+
+    pub fn template_updates_enabled(&self) -> bool {
+        self.template_updates_enabled
     }
 
     /// Set extra context that gets appended to every pipe prompt.
@@ -5920,6 +5934,20 @@ impl PipeManager {
         ))
     }
 
+    /// Preflight registry installs before network I/O. The final write must also
+    /// refuse replacement because another installer can create the file meanwhile.
+    pub fn ensure_store_install_allowed(&self, slug: &str) -> Result<()> {
+        validate_pipe_identifier(slug)?;
+        if !self.template_updates_enabled {
+            match std::fs::symlink_metadata(self.pipes_dir.join(slug).join("pipe.md")) {
+                Ok(_) => return Err(anyhow!("Task template updates are disabled by this build; maintain templates manually.")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Install a pipe from the store registry, tracking its origin for updates.
     pub async fn install_pipe_from_store(
         &self,
@@ -5927,7 +5955,7 @@ impl PipeManager {
         slug: &str,
         version: i64,
     ) -> Result<String> {
-        validate_pipe_identifier(slug)?;
+        self.ensure_store_install_allowed(slug)?;
         // Parse the source_md to get config + body
         let (mut config, body) = parse_frontmatter(source_md)?;
 
@@ -5945,7 +5973,18 @@ impl PipeManager {
         self.ensure_pipe_write_allowed(&name, Some(&content))?;
         let dest_dir = self.pipes_dir.join(&name);
         std::fs::create_dir_all(&dest_dir)?;
-        atomic_write(&dest_dir.join("pipe.md"), &content)?;
+        let path = dest_dir.join("pipe.md");
+        if self.template_updates_enabled {
+            atomic_write(&path, &content)?;
+        } else {
+            // Publish without replacing even if another writer installed this
+            // task after preflight (including writers using another manager).
+            use std::io::Write;
+            let mut tmp = tempfile::NamedTempFile::new_in(&dest_dir)?;
+            tmp.write_all(content.as_bytes())?;
+            tmp.flush()?;
+            tmp.persist_noclobber(&path)?;
+        }
 
         self.load_pipes().await?;
         let _ = remove_tombstone(&self.pipes_dir, &name);
@@ -5961,6 +6000,9 @@ impl PipeManager {
         slug: &str,
         version: i64,
     ) -> Result<()> {
+        if !self.template_updates_enabled {
+            return Err(anyhow!("Task template updates are disabled by this build; maintain templates manually."));
+        }
         validate_pipe_identifier(name)?;
         let dest_dir = self.pipes_dir.join(name);
         if !dest_dir.exists() {
@@ -7859,7 +7901,8 @@ impl PipeManager {
                 std::fs::create_dir_all(&dir)?;
                 atomic_write(&pipe_md, content)?;
                 info!("installed built-in pipe: {}", name);
-            } else if let Ok(local) = std::fs::read_to_string(&pipe_md) {
+            } else if self.template_updates_enabled {
+                let Ok(local) = std::fs::read_to_string(&pipe_md) else { continue };
                 // already installed — don't overwrite the user's copy, but do
                 // repair known-broken instructions left over from older bundles
                 // (e.g. PATCH /meetings/:id, which the server never supported).
@@ -10920,6 +10963,73 @@ mod tests {
         let path = dir.join(format!("{}.md", name));
         std::fs::write(&path, pipe_source(template, name)).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn disabled_template_updates_preserve_installed_tasks_and_allow_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipes_dir = dir.path().join("pipes");
+        let mut manager = PipeManager::new(pipes_dir.clone(), HashMap::new(), None, 0);
+        let original = "---\nschedule: manual\nenabled: true\n---\nOriginal task.";
+        manager.install_pipe_from_store(original, "test-task", 1).await.unwrap();
+        let file = pipes_dir.join("test-task/pipe.md");
+        let before = std::fs::read(&file).unwrap();
+        manager.set_template_updates_enabled(false);
+        assert!(manager.update_pipe_from_store("test-task", "---\nschedule: manual\n---\nReplacement", "test-task", 2).await.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(!pipes_dir.join("test-task/pipe.md.bak").exists());
+        manager.load_pipes().await.unwrap();
+        assert!(manager.get_pipe("test-task").await.unwrap().config.enabled);
+        manager.set_template_updates_enabled(true);
+        manager.update_pipe_from_store("test-task", "---\nschedule: manual\n---\nReplacement", "test-task", 2).await.unwrap();
+        assert_ne!(std::fs::read(&file).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn disabled_template_updates_allow_new_store_installs_but_not_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = PipeManager::new(dir.path().to_path_buf(), HashMap::new(), None, 0);
+        manager.set_template_updates_enabled(false);
+        let original = pipe_source(false, "Original");
+        manager.install_pipe_from_store(&original, "new-task", 1).await.unwrap();
+        let file = dir.path().join("new-task/pipe.md");
+        let before = std::fs::read(&file).unwrap();
+        assert!(manager.install_pipe_from_store(&pipe_source(false, "Replacement"), "new-task", 2).await.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        // Even an unparseable local file must never be treated as a new install.
+        std::fs::write(&file, "manually maintained").unwrap();
+        assert!(manager.install_pipe_from_store(&original, "new-task", 2).await.is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "manually maintained");
+        manager.set_template_updates_enabled(true);
+        manager.install_pipe_from_store(&original, "new-task", 2).await.unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("installed_version: 2"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_template_updates_concurrent_store_installs_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = PipeManager::new(dir.path().to_path_buf(), HashMap::new(), None, 0);
+        manager.set_template_updates_enabled(false);
+        let manager = Arc::new(manager);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = Vec::new();
+        for body in ["First", "Second"] {
+            let manager = manager.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let result = manager.install_pipe_from_store(&pipe_source(false, body), "same-task", 1).await;
+                (body, result)
+            }));
+        }
+        let mut winners = Vec::new();
+        for task in tasks {
+            let (body, result) = task.await.unwrap();
+            if result.is_ok() { winners.push(body); }
+        }
+        assert_eq!(winners.len(), 1);
+        let content = std::fs::read_to_string(dir.path().join("same-task/pipe.md")).unwrap();
+        assert_eq!(parse_frontmatter(&content).unwrap().1, winners[0]);
     }
 
     #[test]

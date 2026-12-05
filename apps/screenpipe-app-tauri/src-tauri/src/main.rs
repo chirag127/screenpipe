@@ -267,8 +267,14 @@ fn get_env(name: &str) -> String {
 
 /// Personal noncommercial source builds only; never a hosted entitlement.
 fn personal_local_build() -> bool {
-    !cfg!(feature = "enterprise-build")
-        && option_env!("SCREENPIPE_PERSONAL_LOCAL_BUILD") == Some("1")
+    personal_local_build_for(
+        cfg!(feature = "enterprise-build"),
+        option_env!("SCREENPIPE_PERSONAL_LOCAL_BUILD"),
+    )
+}
+
+fn personal_local_build_for(enterprise: bool, personal_flag: Option<&str>) -> bool {
+    !enterprise && personal_flag == Some("1")
 }
 
 /// Returns true when SCREENPIPE_SKIP_ONBOARDING is set to a truthy value
@@ -1063,6 +1069,13 @@ async fn main() {
     let suggestions_state = suggestions::SuggestionsState::new();
     #[allow(clippy::single_match)]
     let app = tauri::Builder::default()
+        // Run before frontend modules in every webview, including cached bundles.
+        .plugin(tauri::plugin::Builder::<tauri::Wry>::new("personal-build-policy")
+            .js_init_script(format!(
+                "Object.defineProperty(globalThis, '__SCREENPIPE_PERSONAL_LOCAL_BUILD__', {{ value: {}, writable: false, configurable: false }});",
+                personal_local_build()
+            ))
+            .build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_http::init())
@@ -1349,7 +1362,7 @@ async fn main() {
                 let mut app_submenu_builder = SubmenuBuilder::new(app, "screenpipe")
                     .item(&PredefinedMenuItem::about(app, Some(&localization::ui_text("About screenpipe")), None)?)
                     .separator();
-                if !crate::updates::is_enterprise_build(&app_handle) {
+                if !crate::personal_local_build() && !crate::updates::is_enterprise_build(&app_handle) {
                     app_submenu_builder = app_submenu_builder
                         .item(&MenuItemBuilder::with_id("check_for_updates", localization::ui_text("Check for Updates..."))
                             .build(app)?)
@@ -2786,6 +2799,18 @@ fn manual_reopen(app: &tauri::AppHandle) {
     let _ = app.run_on_main_thread(move || {
         let _ = ShowRewindWindow::Onboarding.show(&foreground);
     });
+}
+
+#[cfg(test)]
+mod personal_build_policy_tests {
+    #[test]
+    fn enterprise_feature_overrides_personal_flag() {
+        assert!(!super::personal_local_build_for(true, Some("1")));
+        assert!(!super::personal_local_build_for(true, None));
+        assert!(super::personal_local_build_for(false, Some("1")));
+        assert!(!super::personal_local_build_for(false, Some("0")));
+        assert!(!super::personal_local_build_for(false, None));
+    }
 }
 
 #[cfg(test)]
