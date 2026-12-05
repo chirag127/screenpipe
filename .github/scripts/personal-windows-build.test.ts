@@ -87,6 +87,15 @@ test('debug-dev aligns the KNF build script with the release C++ runtime without
   expect(section('profile.debug-dev.build-override')).not.toMatch(/^debug-assertions\s*=\s*false/m);
 });
 
+test('personal installer generates the MinSizeRel configuration required by size-optimized native dependencies', () => {
+  const workflow = Bun.YAML.parse(readFileSync(resolve(import.meta.dir, '../workflows/personal-windows-build.yml'), 'utf8')) as any;
+  const job = workflow.jobs.build;
+  const step = job.steps.find((s: any) => s.run === 'bun run build:personal-installer');
+  const env = { ...job.env, ...step.env };
+  expect(env.CMAKE_GENERATOR).toBe('Ninja Multi-Config');
+  expect(env.CMAKE_CONFIGURATION_TYPES?.split(';')).toEqual(['Debug', 'Release', 'RelWithDebInfo', 'MinSizeRel']);
+});
+
 test('workflow automatically builds main in the fork with read-only queued build permissions', () => {
   const workflow = Bun.YAML.parse(readFileSync(resolve(import.meta.dir, '../workflows/personal-windows-build.yml'), 'utf8')) as any;
   expect(workflow.on.push.branches).toEqual(['main']);
