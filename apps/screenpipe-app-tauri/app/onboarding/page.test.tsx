@@ -323,7 +323,8 @@ describe("enterprise onboarding authentication", () => {
     mocks.personalLocalBuild = true;
     mocks.enterprisePolicy.authenticationState = "license_key";
     render(<OnboardingPage />);
-    expect(await screen.findByText("enterprise key form")).toBeInTheDocument();
+    expect(await screen.findByText("regular sign in")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Continue locally without an account" })).not.toBeInTheDocument();
   });
 
   it("personal-local restores a saved plan step to permissions without claiming an account", async () => {
