@@ -65,35 +65,53 @@ pub fn upstream_for(preset: &ResolvedPreset) -> Option<Upstream> {
     })
 }
 
-/// `POST /v1/chat/completions` — plain chat, no pipe.
+/// `POST /v1/local/chat/completions` — plain chat, no pipe.
 ///
-/// The caller's body is forwarded as-is except that `model` is replaced with the
-/// preset's model, so a client can send any placeholder (or the preset name) and
-/// still reach whatever the user has configured.
+/// The caller's body is forwarded except for `model`, which comes from the saved
+/// preset. Personal builds require an exact preset ID; ordinary builds retain
+/// default selection. Build policy cannot be overridden by request JSON.
 pub async fn local_chat_completions(
     State(pm): State<SharedPipeManager>,
-    Json(mut body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Response {
-    // a caller may name a preset in `model`; otherwise use the app default
-    let requested = body
-        .get("model")
-        .and_then(|m| m.as_str())
-        .unwrap_or("default")
-        .to_string();
-
+    if !body.is_object() {
+        return error(StatusCode::BAD_REQUEST, "chat request must be an object");
+    }
     let preset = {
         let mgr = pm.lock().await;
-        mgr.resolve_ai_preset(&requested)
-            .or_else(|| mgr.resolve_ai_preset("default"))
+        mgr.resolve_local_chat_preset(body.get("model").and_then(Value::as_str))
     };
-
-    let Some(preset) = preset else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "no ai preset configured — set one in the app's AI settings",
-        );
+    let preset = match preset {
+        Ok(preset) => preset,
+        Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
+    dispatch_preset_with(
+        preset,
+        body,
+        screenpipe_core::generative_policy::personal_local_build(),
+        send_upstream,
+    )
+    .await
+}
 
+async fn dispatch_preset_with<F, Fut>(
+    preset: ResolvedPreset,
+    mut body: Value,
+    personal_local: bool,
+    send: F,
+) -> Response
+where
+    F: FnOnce(Upstream, Value, bool) -> Fut,
+    Fut: std::future::Future<Output = Response>,
+{
+    if !body.is_object() {
+        return error(StatusCode::BAD_REQUEST, "chat request must be an object");
+    }
+    if let Err(err) =
+        screenpipe_core::generative_policy::validate_generative_preset(&preset, personal_local)
+    {
+        return error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
     let Some(upstream) = upstream_for(&preset) else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -103,8 +121,32 @@ pub async fn local_chat_completions(
 
     // the preset decides the model, not the caller
     body["model"] = json!(upstream.model);
+    send(upstream, body, personal_local).await
+}
 
-    let client = reqwest::Client::new();
+async fn send_upstream(upstream: Upstream, body: Value, personal_local: bool) -> Response {
+    let client = if personal_local {
+        // Never route loopback traffic through an OS/environment proxy or follow
+        // redirects. Provider failures must not replay a generative request.
+        match reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(120))
+            .build()
+        {
+            Ok(client) => client,
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "could not initialize the ai transport",
+                )
+            }
+        }
+    } else {
+        reqwest::Client::new()
+    };
     let mut request = client.post(&upstream.url).json(&body);
     if let Some(key) = upstream.api_key.as_ref().filter(|k| !k.is_empty()) {
         request = request.bearer_auth(key);
@@ -113,12 +155,26 @@ pub async fn local_chat_completions(
     let response = match request.send().await {
         Ok(r) => r,
         Err(e) => {
-            return error(
-                StatusCode::BAD_GATEWAY,
-                &format!("could not reach the ai provider: {e}"),
-            )
+            return if personal_local {
+                error(
+                    StatusCode::BAD_GATEWAY,
+                    "could not reach the configured ai provider",
+                )
+            } else {
+                error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("could not reach the ai provider: {e}"),
+                )
+            }
         }
     };
+
+    if personal_local && response.status().is_redirection() {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "the configured ai provider returned a redirect; redirects are disabled",
+        );
+    }
 
     let status = StatusCode::from_u16(response.status().as_u16())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -169,6 +225,168 @@ mod tests {
             executor: None,
             executor_config: None,
         }
+    }
+
+    #[tokio::test]
+    async fn personal_dispatch_validates_before_transport_and_preserves_body() {
+        let mut allowed = preset(Some("custom"), Some("http://127.0.0.1:8787/v1"));
+        allowed.model = "gpt-6-astra".into();
+        let body = json!({"model":"saved-id", "stream":true,
+            "messages":[{"role":"user", "content":"synthetic"}],
+            "tools":[{"type":"function", "function":{"name":"synthetic"}}]});
+        let response = dispatch_preset_with(
+            allowed,
+            body.clone(),
+            true,
+            |upstream, sent, personal| async move {
+                assert!(personal);
+                assert_eq!(upstream.url, "http://127.0.0.1:8787/v1/chat/completions");
+                assert_eq!(upstream.api_key.as_deref(), Some("k"));
+                assert_eq!(sent["model"], "gpt-6-astra");
+                assert_eq!(sent["messages"], body["messages"]);
+                assert_eq!(sent["tools"], body["tools"]);
+                assert_eq!(sent["stream"], true);
+                Response::builder()
+                    .status(200)
+                    .body(Body::from("synthetic"))
+                    .unwrap()
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        for provider in [
+            None,
+            Some("openai-chatgpt"),
+            Some("screenpipe-cloud"),
+            Some("acp"),
+        ] {
+            let mut invalid = preset(provider, Some("http://127.0.0.1:8787/v1"));
+            invalid.model = "gpt-6-astra".into();
+            let response = dispatch_preset_with(invalid, json!({}), true, |_, _, _| async {
+                panic!("invalid preset must never reach transport")
+            })
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_dispatch_does_not_retry_provider_failure() {
+        let mut allowed = preset(Some("custom"), Some("http://127.0.0.1:8787/v1"));
+        allowed.model = "gpt-6-astra".into();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let response = dispatch_preset_with(allowed, json!({}), true, |_, _, _| async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            error(StatusCode::BAD_GATEWAY, "synthetic provider failure")
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn restricted_transport_refuses_redirects_and_forwards_provider_bytes() {
+        use wiremock::{
+            matchers::{header, method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        let target = MockServer::start().await;
+        // An ephemeral local stub, never the configured live inference endpoint.
+        for status in [301, 302, 303, 307, 308, 401, 429, 500, 200] {
+            server.reset().await;
+            let bytes = if status == 200 {
+                "data: {\"choices\":[]}\n\ndata: [DONE]\n\n"
+            } else {
+                "synthetic provider error"
+            };
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(header("authorization", "Bearer synthetic"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", format!("{}/redirected", target.uri()))
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(bytes),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let response = send_upstream(
+                Upstream {
+                    url: format!("{}/v1/chat/completions", server.uri()),
+                    model: "gpt-6-astra".into(),
+                    api_key: Some("synthetic".into()),
+                },
+                json!({"model":"gpt-6-astra"}),
+                true,
+            )
+            .await;
+            if (300..400).contains(&status) {
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+                assert!(response.headers().get("location").is_none());
+            } else {
+                assert_eq!(response.status().as_u16(), status);
+                assert_eq!(
+                    response.headers()[header::CONTENT_TYPE],
+                    "text/event-stream"
+                );
+                let actual = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                assert_eq!(actual.as_ref(), bytes.as_bytes());
+            }
+            server.verify().await;
+            assert!(target.received_requests().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_handler_rejects_stale_selection_despite_json_policy_override() {
+        if !screenpipe_core::generative_policy::personal_local_build() {
+            return; // Exercised by the SCREENPIPE_PERSONAL_LOCAL_BUILD=1 test run.
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let store_path = temp.path().join("store.bin");
+        let bytes = serde_json::to_vec(&json!({"settings":{"aiPresets":[{
+            "id":"saved", "defaultPreset":true, "provider":"custom",
+            "model":"gpt-6-astra", "url":"http://127.0.0.1:8787/v1", "apiKey":"synthetic"
+        }]}}))
+        .unwrap();
+        std::fs::write(&store_path, &bytes).unwrap();
+        let manager = Arc::new(Mutex::new(screenpipe_core::pipes::PipeManager::new(
+            temp.path().join("pipes"),
+            std::collections::HashMap::new(),
+            None,
+            0,
+        )));
+        for body in [
+            json!({}),
+            json!({"model":"missing", "personal_local":false}),
+            json!([]),
+        ] {
+            let response = local_chat_completions(State(manager.clone()), Json(body)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(std::fs::read(&store_path).unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_dispatch_keeps_non_astra_presets() {
+        let response = dispatch_preset_with(
+            preset(Some("openai"), None),
+            json!({"model":"saved-id"}),
+            false,
+            |upstream, body, personal| async move {
+                assert!(!personal);
+                assert_eq!(upstream.url, "https://api.openai.com/v1/chat/completions");
+                assert_eq!(body["model"], "some-model");
+                Response::new(Body::empty())
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]

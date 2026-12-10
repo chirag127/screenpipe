@@ -36,7 +36,7 @@ import { testAiPresetConnection } from "@/lib/utils/ai-preset-connection";
 import { geminiSelectionUpdate, isGeminiPreset, type AIProviderChoice } from "@/lib/utils/gemini-preset";
 import { CHATGPT_FALLBACK_MODELS } from "@/lib/utils/chatgpt-preset";
 import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
-import { initialPersonalLocalPreset, sapAicPresetDraft } from "@/lib/personal-local-preset";
+import { canonicalPersonalPreset, initialPersonalLocalPreset, sapAicPresetDraft } from "@/lib/personal-local-preset";
 import { openBusinessUpgradeSurface } from "@/lib/upgrade-flow";
 import { Label } from "../ui/label";
 import { Input } from "../ui/input";
@@ -99,7 +99,7 @@ import {
   rectSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { aiEndpointUrl } from "@/lib/utils/ai-endpoint-url";
+import { aiEndpointUrl, normalizeAiBaseUrl } from "@/lib/utils/ai-endpoint-url";
 import { fetchAiGateway } from "@/lib/ai-gateway-url";
 import {
   Tooltip,
@@ -277,6 +277,14 @@ const AISection = ({
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [modelLimitsOpen, setModelLimitsOpen] = useState(false);
   const diagnosticsAbortRef = useRef<AbortController | null>(null);
+  const customUrlRef = useRef<HTMLInputElement>(null);
+  const [sapPreparationCount, setSapPreparationCount] = useState(0);
+
+  useEffect(() => {
+    if (sapPreparationCount === 0) return;
+    customUrlRef.current?.scrollIntoView({ block: "center", behavior: "instant" });
+    customUrlRef.current?.focus({ preventScroll: true });
+  }, [sapPreparationCount]);
   const [chatgptLoggedIn, setChatgptLoggedIn] = useState(false);
   const [chatgptLoading, setChatgptLoading] = useState(false);
   const [chatgptChecking, setChatgptChecking] = useState(
@@ -364,8 +372,12 @@ const AISection = ({
 
   // Set by AcpInstallGate: true when the selected binary agent's CLI is missing.
   const [acpInstallBlocked, setAcpInstallBlocked] = useState(false);
-  const connectionFieldErrors = useMemo(
-    () => validateAiPresetConnectionFields(settingsPreset || {}),
+  const connectionFieldErrors = useMemo<Record<string, string>>(
+    () => ({
+      ...validateAiPresetConnectionFields(settingsPreset || {}),
+      ...(PERSONAL_LOCAL_BUILD && settingsPreset?.provider === "custom" && !settingsPreset.apiKey?.trim()
+        ? { apiKey: "Personal AI requires the configured proxy API key" } : {}),
+    }),
     [settingsPreset],
   );
   const formErrors = useMemo(
@@ -383,7 +395,7 @@ const AISection = ({
   );
   const connectionTestPassed =
     lastValidatedConnectionFingerprint === currentConnectionFingerprint;
-  const apiKeyRequired = isAiApiKeyRequired(settingsPreset || {});
+  const apiKeyRequired = (PERSONAL_LOCAL_BUILD && settingsPreset?.provider === "custom") || isAiApiKeyRequired(settingsPreset || {});
 
   const isFormValid = useMemo(() => {
     // Name is not required: an empty name gets auto-generated at save time.
@@ -538,7 +550,7 @@ const AISection = ({
       setTestStatus("idle");
       setTestResults(INITIAL_DIAGNOSTICS);
     }
-    setSettingsPreset(prev => ({ ...prev, ...presetsObject }));
+    setSettingsPreset(prev => canonicalPersonalPreset({ ...prev, ...presetsObject }, PERSONAL_LOCAL_BUILD));
   }, []);
 
   const handleApiKeyChange = useCallback((value: string, isValid: boolean) => {
@@ -1309,13 +1321,16 @@ const AISection = ({
       {PERSONAL_LOCAL_BUILD && (
         <div className="rounded-lg border p-3 space-y-2 text-sm">
           <p className="font-medium">Personal local mode</p>
-          <p className="text-muted-foreground">Ollama runs on your device with no hosted inference charge. Hosted providers and SAP AIC may incur usage costs and require their usual authorization. A local proxy does not mean local inference.</p>
+          <p className="text-muted-foreground">New presets propose the personal Astra route. SAP AIC may incur usage costs and requires its usual authorization. A local proxy does not mean local inference. Local transcription, OCR, and embeddings are separate.</p>
           {!preset && (
-            <Button type="button" variant="outline" onClick={() => updateSettingsPreset(sapAicPresetDraft())}>
-              Configure SAP AIC proxy
+            <Button type="button" variant="outline" onClick={() => {
+              updateSettingsPreset(sapAicPresetDraft(settingsPreset));
+              setSapPreparationCount((count) => count + 1);
+            }}>
+              Prepare SAP AIC settings
             </Button>
           )}
-          <p className="text-muted-foreground">For SAP AIC, use Custom with your running sap-aic-openai-proxy base URL ending in /v1 and its configured proxy API key if required, not SAP session cookies. Refresh models, select a chat model exposed by that proxy, and test the connection before saving. No endpoint, credentials, or model are supplied automatically.</p>
+          <p className="text-muted-foreground">This prepares the fields below; it does not install or start the proxy. The setup draft uses Custom, http://127.0.0.1:8787/v1, and gpt-6-astra. Supply the configured proxy API key, not SAP session cookies, and test the connection before saving. Personal AI requires an authenticated proxy; keyless proxy configurations are not supported. Saved presets are preserved. These defaults do not yet enforce routing across all AI entry points.</p>
         </div>
       )}
 
@@ -1370,7 +1385,9 @@ const AISection = ({
 
       {settingsPreset?.provider === "custom" && !isGeminiPreset(settingsPreset) && (
         <ValidatedInput
+          key={`url-${settingsPreset?.provider}-${sapPreparationCount}`}
           id="customAiUrl"
+          ref={customUrlRef}
           label={ui("Custom URL")}
           value={settingsPreset?.url || ""}
           onChange={(value, isValid) => updateSettingsPreset({ url: value })}
@@ -1395,6 +1412,7 @@ const AISection = ({
               </Label>
               <div className="flex-grow relative">
                 <ValidatedInput
+                  key={`key-${settingsPreset?.provider}-${normalizeAiBaseUrl(settingsPreset?.url)}`}
                   id="aiApiKey"
                   type={showApiKey ? "text" : "password"}
                   value={settingsPreset?.apiKey || ""}

@@ -33,7 +33,7 @@ shebang or `use` line that must come first. Use `//` for Rust/TS/JS/Swift and
 // https://screenpipe.com
 ```
 
-Agent-facing prompt and instruction artifacts—including `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, prompt
+Agent-facing prompt and instruction artifacts—including `AGENTS.md`, `SKILL.md`, prompt
 fixtures, and generated copies of those artifacts—are exempt because their
 contents can be interpreted as instructions by downstream agents.
 

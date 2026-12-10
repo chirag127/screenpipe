@@ -7,6 +7,7 @@
 //! Implements [`AgentExecutor`] for the pi CLI (`@earendil-works/pi-coding-agent`).
 //! Pi is installed via bun and executed as a subprocess in "print" mode (`pi -p`).
 
+use super::launch_error::LaunchError;
 use super::{install_spawned_pid, AgentExecutor, AgentOutput, ExecutionHandle};
 use anyhow::{anyhow, Result};
 use arc_swap::ArcSwap;
@@ -1981,7 +1982,9 @@ impl PiExecutor {
         #[cfg(windows)]
         cmd.creation_flags(BACKGROUND_SPAWN_FLAGS);
 
-        let mut child = cmd.spawn()?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| LaunchError::new(cmd.as_std().get_program(), error))?;
         let pid = child.id();
 
         #[cfg(windows)]
@@ -2157,7 +2160,9 @@ impl PiExecutor {
         #[cfg(windows)]
         cmd.creation_flags(BACKGROUND_SPAWN_FLAGS);
 
-        let mut child = cmd.spawn()?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| LaunchError::new(cmd.as_std().get_program(), error))?;
         let pid = child.id();
 
         #[cfg(windows)]
@@ -2735,13 +2740,9 @@ impl AgentExecutor for PiExecutor {
             cmd.creation_flags(BACKGROUND_SPAWN_FLAGS);
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
-            anyhow!(
-                "pi installation failed: could not run bun at {}: {}",
-                bun,
-                e
-            )
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| LaunchError::new(cmd.as_std().get_program(), error))?;
         #[cfg(windows)]
         let assignment = KillOnDropJob::assign(&child);
         #[cfg(windows)]
@@ -3669,7 +3670,7 @@ pub fn bun_version_string(bun: &str) -> String {
     match cmd.output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Ok(o) => format!("unknown ({})", describe_exit_status(&o.status)),
-        Err(e) => format!("unknown (failed to run: {})", e),
+        Err(error) => format!("unknown ({})", LaunchError::new(cmd.get_program(), error)),
     }
 }
 

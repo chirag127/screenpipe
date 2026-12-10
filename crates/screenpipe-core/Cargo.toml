@@ -82,6 +82,8 @@ cargo-clippy = []
 # feature only for its separately distributed Enterprise build; consumer and
 # standalone CLI builds leave it disabled.
 enterprise-build = []
+# Actual Enterprise package identity, unlike the shared enterprise-support capability.
+enterprise-package = []
 acp = ["dep:agent-client-protocol"]
 security = ["dep:regex", "dep:lazy_static"]
 secrets = ["dep:screenpipe-secrets", "dep:screenpipe-vault"]

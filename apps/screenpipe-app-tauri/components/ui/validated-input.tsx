@@ -1,9 +1,12 @@
-import React, { useState, useCallback, useEffect, useMemo, useRef } from "react";
+// screenpipe — AI that knows everything you've seen, said, or heard
+// https://screenpipe.com
+
+import React, { useState, useCallback, useEffect, useRef } from "react";
 import { Input, InputProps } from "./input";
 import { Label } from "./label";
 import { cn } from "@/lib/utils";
 import { AlertCircle, CheckCircle2, Info } from "lucide-react";
-import { debounce, FieldValidationResult } from "@/lib/utils/validation";
+import { FieldValidationResult } from "@/lib/utils/validation";
 import {
   Tooltip,
   TooltipContent,
@@ -66,19 +69,24 @@ export const ValidatedInput = React.forwardRef<HTMLInputElement, ValidatedInputP
       [ref],
     );
 
-    // Debounced validation function
-    const debouncedValidation = useMemo(
-      () => debounce((val: string) => {
-        if (validation) {
-          const result = validation(val);
-          setValidationResult(result);
-          onChange?.(val, result.isValid);
-        } else {
-          onChange?.(val, true);
-        }
-      }, debounceMs),
-      [validation, onChange, debounceMs]
-    );
+    // Own one timer for this field, not one per inline callback render.
+    // Connection changes remount the field; unmount must discard its old edit.
+    const timerRef = useRef<ReturnType<typeof setTimeout>>();
+    const callbacksRef = useRef({ validation, onChange });
+    useEffect(() => {
+      callbacksRef.current = { validation, onChange };
+    }, [validation, onChange]);
+    useEffect(() => () => clearTimeout(timerRef.current), []);
+
+    const debouncedValidation = useCallback((val: string) => {
+      clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        const callbacks = callbacksRef.current;
+        const result = callbacks.validation?.(val) ?? { isValid: true };
+        setValidationResult(result);
+        callbacks.onChange?.(val, result.isValid);
+      }, debounceMs);
+    }, [debounceMs]);
 
     const handleChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
       const newValue = e.target.value;

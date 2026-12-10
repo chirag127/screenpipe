@@ -162,8 +162,8 @@ The skill covers the recorder-first service default, explicit API-only server mo
 ## Repository guide
 
 Start with [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and contribution
-requirements. Agents should also read [AGENTS.md](AGENTS.md); [CLAUDE.md](CLAUDE.md)
-points to the same instructions.
+requirements. Agents should also read [AGENTS.md](AGENTS.md) for the consolidated
+project instructions.
 
 | Directory | Contents |
 | --- | --- |

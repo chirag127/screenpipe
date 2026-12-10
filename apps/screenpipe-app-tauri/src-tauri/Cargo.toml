@@ -343,6 +343,7 @@ enterprise-support = [
 enterprise-build = [
     "enterprise-support",
     "screenpipe-config/enterprise-build",
+    "screenpipe-core/enterprise-package",
 ]
 
 qwen3-asr = ["screenpipe-engine/qwen3-asr"]

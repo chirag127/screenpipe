@@ -16,6 +16,9 @@ pub mod connections;
 pub mod favorites;
 pub mod mcp_access;
 pub mod permissions;
+mod personal_reports;
+#[cfg(test)]
+mod personal_reports_tests;
 pub mod preset_fallback;
 pub mod sync;
 
@@ -122,6 +125,10 @@ const BUNDLED_BUILTIN_PIPES: &[(&str, &str)] = &[
     (
         "standup-update",
         include_str!("../../assets/pipes/standup-update/pipe.md"),
+    ),
+    (
+        "weekly-review",
+        include_str!("../../assets/pipes/weekly-review/pipe.md"),
     ),
     (
         "ai-habits",
@@ -2078,6 +2085,48 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
             })
     }?;
 
+    resolved_preset_from_value(preset, false, read_chatgpt_oauth_token)
+}
+
+/// Parse before any provider credential lookup. The personal branch must remain
+/// side-effect-free: no OAuth lookup/refresh, bootstrap, or preset substitution.
+fn resolved_preset_from_value(
+    preset: &serde_json::Value,
+    personal_local: bool,
+    oauth_token: impl FnOnce() -> Option<String>,
+) -> Option<ResolvedPreset> {
+    if personal_local {
+        // Reject opaque executor data even when the provider claims to be custom.
+        for field in ["executor", "executorConfig", "executor_config", "acpAgent"] {
+            if preset.get(field).is_some_and(|value| !value.is_null()) {
+                return None;
+            }
+        }
+        let resolved = ResolvedPreset {
+            model: preset.get("model")?.as_str()?.to_owned(),
+            provider: preset
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            url: preset
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            api_key: preset
+                .get("apiKey")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            prompt: preset
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            executor: None,
+            executor_config: None,
+        };
+        crate::generative_policy::validate_generative_preset(&resolved, true).ok()?;
+        return Some(resolved);
+    }
+
     let is_acp = preset.get("provider").and_then(|value| value.as_str()) == Some("acp");
     let executor_config = if is_acp {
         preset.get("acpAgent").cloned().or_else(|| {
@@ -2138,7 +2187,7 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
     // ChatGPT OAuth: read token from secrets store (primary) or legacy file (fallback),
     // auto-refreshing if expired.
     if provider.as_deref() == Some("openai-chatgpt") && api_key.is_none() {
-        api_key = read_chatgpt_oauth_token();
+        api_key = oauth_token();
     }
 
     let prompt = preset
@@ -2156,6 +2205,46 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
         executor: is_acp.then(|| "acp".to_string()),
         executor_config,
     })
+}
+
+/// Resolve local chat separately from pipe defaults. Personal requests read only
+/// the selected record, before any bootstrap or OAuth-capable legacy resolver.
+fn resolve_local_chat_preset_for(
+    pipes_dir: &Path,
+    preset_id: Option<&str>,
+    personal_local: bool,
+) -> Result<ResolvedPreset> {
+    if !personal_local {
+        return resolve_preset(pipes_dir, preset_id.unwrap_or("default"))
+            .or_else(|| resolve_preset(pipes_dir, "default"))
+            .ok_or_else(|| {
+                anyhow::anyhow!("no ai preset configured — set one in the app's AI settings")
+            });
+    }
+
+    let invalid = || {
+        anyhow::anyhow!(
+            "personal AI requires an explicitly selected, saved custom gpt-6-astra preset at http://127.0.0.1:8787/v1 with credentials and no alternate executor; repair the selection in AI settings"
+        )
+    };
+    let id = preset_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(invalid)?;
+    let store_path = pipes_dir.parent().ok_or_else(invalid)?.join("store.bin");
+    let store = read_store_bin(&store_path).ok_or_else(invalid)?;
+    let presets = store
+        .get("settings")
+        .and_then(|settings| settings.get("aiPresets"))
+        .and_then(|presets| presets.as_array())
+        .ok_or_else(invalid)?;
+    let mut matches = presets
+        .iter()
+        .filter(|preset| preset.get("id").and_then(|value| value.as_str()) == Some(id));
+    let selected = matches.next().ok_or_else(invalid)?;
+    if matches.next().is_some() {
+        return Err(invalid());
+    }
+    resolved_preset_from_value(selected, true, read_chatgpt_oauth_token).ok_or_else(invalid)
 }
 
 /// Enumerate the preset IDs currently in `store.bin`, for surfacing in error
@@ -3311,6 +3400,16 @@ impl PipeManager {
         resolve_preset(&self.pipes_dir, preset_id)
     }
 
+    /// Local-chat selection uses compiled package policy, never request JSON.
+    /// Personal builds require an exact saved ID and do not bootstrap or refresh OAuth.
+    pub fn resolve_local_chat_preset(&self, preset_id: Option<&str>) -> Result<ResolvedPreset> {
+        resolve_local_chat_preset_for(
+            &self.pipes_dir,
+            preset_id,
+            crate::generative_policy::personal_local_build(),
+        )
+    }
+
     pub fn set_on_output_line(&mut self, cb: OnPipeOutputLine) {
         self.on_output_line = Some(cb);
     }
@@ -3449,6 +3548,13 @@ impl PipeManager {
             }
 
             config.name = dir_name.clone();
+            personal_reports::enroll(
+                &self.pipes_dir,
+                &dir_name,
+                &content,
+                &mut config,
+                crate::generative_policy::personal_local_build(),
+            );
             if let Some(&enabled) = local_overrides.get(&dir_name) {
                 config.enabled = enabled;
             }
@@ -3659,6 +3765,7 @@ impl PipeManager {
             // scheduler state without producing a log. Using the displayed
             // `last_run` instead would drift the countdown off the real one.
             status.next_run = next_run_at(&status.config, scheduler_anchor.or(status.last_run));
+            personal_reports::update_status(&self.pipes_dir, &name, &mut status);
             result.push(status);
         }
         result
@@ -3834,6 +3941,7 @@ impl PipeManager {
         }
         // Same anchoring rule as `list_pipes` — see the comment there.
         status.next_run = next_run_at(&status.config, scheduler_anchor.or(status.last_run));
+        personal_reports::update_status(&self.pipes_dir, name, &mut status);
         Some(status)
     }
 
@@ -4142,6 +4250,13 @@ impl PipeManager {
             }
         };
 
+        let personal_report = personal_reports::resolve_run(
+            &self.pipes_dir,
+            name,
+            &config,
+            crate::generative_policy::personal_local_build(),
+        )?;
+
         // Shared PID — updated synchronously by the executor as soon as the
         // subprocess spawns. The stop API can set an early-stop sentinel on
         // this atomic before the PID exists.
@@ -4201,7 +4316,17 @@ impl PipeManager {
             preset_prompt,
             run_agent,
             run_executor_config,
-        ) = if let Some(preset) = mastra_workflow_preset(&config, &self.executors) {
+        ) = if let Some(preset) = personal_report {
+            (
+                preset.model,
+                preset.provider,
+                preset.url,
+                preset.api_key,
+                preset.prompt,
+                "pi".to_string(),
+                None,
+            )
+        } else if let Some(preset) = mastra_workflow_preset(&config, &self.executors) {
             (
                 preset.model,
                 preset.provider,
@@ -4505,27 +4630,39 @@ impl PipeManager {
                         .await;
                 }
             }
-            let run_result = tokio::time::timeout(
-                timeout_duration,
-                executor.run_streaming(
-                    &prompt,
+            let run_result = tokio::time::timeout(timeout_duration, async {
+                personal_reports::validate_dispatch(
+                    pipe_dir
+                        .parent()
+                        .ok_or_else(|| anyhow!("missing pipes directory"))?,
+                    &config.name,
+                    &config,
                     &run_model,
-                    &pipe_dir,
                     run_provider.as_deref(),
                     run_provider_url.as_deref(),
                     run_api_key.as_deref(),
-                    Some(shared_pid.clone()),
-                    line_tx,
-                    history_enabled,
-                    Some(config.effort.as_str()),
-                    Some(&pipe_system_prompt),
-                    mcp_allowlist_arg(&mcp_server_allowlist),
-                    // Owner tag: must match the frontend's pipeSessionId()
-                    // format (`pipe:<name>:<execId>`) for source links.
-                    Some(session_owner.as_str()),
-                    run_executor_config.as_ref(),
-                ),
-            )
+                )?;
+                executor
+                    .run_streaming(
+                        &prompt,
+                        &run_model,
+                        &pipe_dir,
+                        run_provider.as_deref(),
+                        run_provider_url.as_deref(),
+                        run_api_key.as_deref(),
+                        Some(shared_pid.clone()),
+                        line_tx,
+                        history_enabled,
+                        Some(config.effort.as_str()),
+                        Some(&pipe_system_prompt),
+                        mcp_allowlist_arg(&mcp_server_allowlist),
+                        // Owner tag: must match the frontend's pipeSessionId()
+                        // format (`pipe:<name>:<execId>`) for source links.
+                        Some(session_owner.as_str()),
+                        run_executor_config.as_ref(),
+                    )
+                    .await
+            })
             .await;
             if run_result.is_ok() {
                 run_handle.mark_finished();
@@ -4785,6 +4922,12 @@ impl PipeManager {
                     None => return Err(self.pipe_not_found_error(name)),
                 }
             };
+            let personal_report = personal_reports::resolve_run(
+                &self.pipes_dir,
+                name,
+                &config,
+                crate::generative_policy::personal_local_build(),
+            )?;
             let preset_ids = effective_preset_ids(&self.pipes_dir, &config);
 
             let shared_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -4847,7 +4990,19 @@ impl PipeManager {
                 active_preset_idx,
                 run_agent,
                 run_executor_config,
-            ) = if let Some(preset) = mastra_workflow_preset(&config, &self.executors) {
+            ) = if let Some(preset) = personal_report {
+                (
+                    preset.model,
+                    preset.provider,
+                    preset.url,
+                    preset.api_key,
+                    preset.prompt,
+                    None,
+                    None,
+                    "pi".to_string(),
+                    None,
+                )
+            } else if let Some(preset) = mastra_workflow_preset(&config, &self.executors) {
                 (
                     preset.model,
                     preset.provider,
@@ -5188,27 +5343,39 @@ impl PipeManager {
                         .await;
                 }
             }
-            let run_result = tokio::time::timeout(
-                timeout_duration,
-                executor.run_streaming(
-                    &prompt,
+            let run_result = tokio::time::timeout(timeout_duration, async {
+                personal_reports::validate_dispatch(
+                    pipe_dir
+                        .parent()
+                        .ok_or_else(|| anyhow!("missing pipes directory"))?,
+                    &config.name,
+                    &config,
                     &run_model,
-                    &pipe_dir,
                     run_provider.as_deref(),
                     run_provider_url.as_deref(),
                     run_api_key.as_deref(),
-                    Some(shared_pid.clone()),
-                    line_tx,
-                    history_enabled,
-                    Some(config.effort.as_str()),
-                    Some(&pipe_system_prompt),
-                    mcp_allowlist_arg(&mcp_server_allowlist),
-                    // Owner tag: must match the frontend's pipeSessionId()
-                    // format (`pipe:<name>:<execId>`) for source links.
-                    Some(session_owner.as_str()),
-                    run_executor_config.as_ref(),
-                ),
-            )
+                )?;
+                executor
+                    .run_streaming(
+                        &prompt,
+                        &run_model,
+                        &pipe_dir,
+                        run_provider.as_deref(),
+                        run_provider_url.as_deref(),
+                        run_api_key.as_deref(),
+                        Some(shared_pid.clone()),
+                        line_tx,
+                        history_enabled,
+                        Some(config.effort.as_str()),
+                        Some(&pipe_system_prompt),
+                        mcp_allowlist_arg(&mcp_server_allowlist),
+                        // Owner tag: must match the frontend's pipeSessionId()
+                        // format (`pipe:<name>:<execId>`) for source links.
+                        Some(session_owner.as_str()),
+                        run_executor_config.as_ref(),
+                    )
+                    .await
+            })
             .await;
             if run_result.is_ok() {
                 run_handle.mark_finished();
@@ -6001,7 +6168,9 @@ impl PipeManager {
         version: i64,
     ) -> Result<()> {
         if !self.template_updates_enabled {
-            return Err(anyhow!("Task template updates are disabled by this build; maintain templates manually."));
+            return Err(anyhow!(
+                "Task template updates are disabled by this build; maintain templates manually."
+            ));
         }
         validate_pipe_identifier(name)?;
         let dest_dir = self.pipes_dir.join(name);
@@ -6349,7 +6518,18 @@ impl PipeManager {
 
                 // Check each pipe
                 let pipe_snapshot: Vec<(String, PipeConfig, String)> = {
-                    let p = pipes.lock().await;
+                    let mut p = pipes.lock().await;
+                    // Retry enrollment on the existing 30-second tick, without a
+                    // new timer or writes to installed manifests/local overrides.
+                    for (name, (config, _, raw)) in p.iter_mut() {
+                        personal_reports::enroll(
+                            &pipes_dir,
+                            name,
+                            raw,
+                            config,
+                            crate::generative_policy::personal_local_build(),
+                        );
+                    }
                     let mut snapshot: Vec<(String, PipeConfig, String)> = p
                         .iter()
                         .map(|(n, (c, b, _))| (n.clone(), c.clone(), b.clone()))
@@ -6565,6 +6745,18 @@ impl PipeManager {
                         continue;
                     }
 
+                    let personal_report = match personal_reports::resolve_run(
+                        &pipes_dir,
+                        name,
+                        config,
+                        crate::generative_policy::personal_local_build(),
+                    ) {
+                        Ok(preset) => preset,
+                        Err(error) => {
+                            debug!("scheduler: pipe '{}': {}", name, error);
+                            continue;
+                        }
+                    };
                     let triggered_by_event = event_triggered.contains_key(name);
                     let trigger = if connection_triggered.contains(name) {
                         "connection"
@@ -6724,7 +6916,19 @@ impl PipeManager {
                         executor_config,
                         active_preset_id,
                         active_preset_idx,
-                    ) = if let Some(preset) = mastra_workflow_preset(config, &executors) {
+                    ) = if let Some(preset) = personal_report {
+                        (
+                            preset.model,
+                            preset.provider,
+                            preset.url,
+                            preset.api_key,
+                            preset.prompt,
+                            "pi".to_string(),
+                            None,
+                            None,
+                            None,
+                        )
+                    } else if let Some(preset) = mastra_workflow_preset(config, &executors) {
                         (
                             preset.model,
                             preset.provider,
@@ -7132,6 +7336,7 @@ impl PipeManager {
                     let fallback_event_context = event_triggered.get(name).cloned();
                     let fallback_runner = fallback_runner.clone();
                     let fallback_registry = fallback_registry.clone();
+                    let dispatch_config = config.clone();
                     let max_fallback_attempts = if run_agent == CHAT_DESTINATION_EXECUTOR
                         || is_enterprise_managed(config)
                     {
@@ -7315,27 +7520,37 @@ impl PipeManager {
                                     .await;
                             }
                         }
-                        let run_result = tokio::time::timeout(
-                            timeout_duration,
-                            executor.run_streaming(
-                                &prompt,
+                        let run_result = tokio::time::timeout(timeout_duration, async {
+                            personal_reports::validate_dispatch(
+                                &pipes_dir_for_mark,
+                                &pipe_name,
+                                &dispatch_config,
                                 &model,
-                                &pipe_dir,
                                 provider.as_deref(),
                                 provider_url.as_deref(),
                                 api_key.as_deref(),
-                                Some(shared_pid.clone()),
-                                line_tx,
-                                history_enabled,
-                                Some(effort.as_str()),
-                                Some(&pipe_system_prompt),
-                                mcp_allowlist_arg(&mcp_server_allowlist),
-                                // Owner tag — must match pipeSessionId() on the
-                                // frontend. See run_pipe_with_trigger.
-                                Some(session_owner.as_str()),
-                                executor_config.as_ref(),
-                            ),
-                        )
+                            )?;
+                            executor
+                                .run_streaming(
+                                    &prompt,
+                                    &model,
+                                    &pipe_dir,
+                                    provider.as_deref(),
+                                    provider_url.as_deref(),
+                                    api_key.as_deref(),
+                                    Some(shared_pid.clone()),
+                                    line_tx,
+                                    history_enabled,
+                                    Some(effort.as_str()),
+                                    Some(&pipe_system_prompt),
+                                    mcp_allowlist_arg(&mcp_server_allowlist),
+                                    // Owner tag — must match pipeSessionId() on the
+                                    // frontend. See run_pipe_with_trigger.
+                                    Some(session_owner.as_str()),
+                                    executor_config.as_ref(),
+                                )
+                                .await
+                        })
                         .await;
                         if run_result.is_ok() {
                             run_handle.mark_finished();
@@ -7902,7 +8117,9 @@ impl PipeManager {
                 atomic_write(&pipe_md, content)?;
                 info!("installed built-in pipe: {}", name);
             } else if self.template_updates_enabled {
-                let Ok(local) = std::fs::read_to_string(&pipe_md) else { continue };
+                let Ok(local) = std::fs::read_to_string(&pipe_md) else {
+                    continue;
+                };
                 // already installed — don't overwrite the user's copy, but do
                 // repair known-broken instructions left over from older bundles
                 // (e.g. PATCH /meetings/:id, which the server never supported).
@@ -10971,17 +11188,36 @@ mod tests {
         let pipes_dir = dir.path().join("pipes");
         let mut manager = PipeManager::new(pipes_dir.clone(), HashMap::new(), None, 0);
         let original = "---\nschedule: manual\nenabled: true\n---\nOriginal task.";
-        manager.install_pipe_from_store(original, "test-task", 1).await.unwrap();
+        manager
+            .install_pipe_from_store(original, "test-task", 1)
+            .await
+            .unwrap();
         let file = pipes_dir.join("test-task/pipe.md");
         let before = std::fs::read(&file).unwrap();
         manager.set_template_updates_enabled(false);
-        assert!(manager.update_pipe_from_store("test-task", "---\nschedule: manual\n---\nReplacement", "test-task", 2).await.is_err());
+        assert!(manager
+            .update_pipe_from_store(
+                "test-task",
+                "---\nschedule: manual\n---\nReplacement",
+                "test-task",
+                2
+            )
+            .await
+            .is_err());
         assert_eq!(std::fs::read(&file).unwrap(), before);
         assert!(!pipes_dir.join("test-task/pipe.md.bak").exists());
         manager.load_pipes().await.unwrap();
         assert!(manager.get_pipe("test-task").await.unwrap().config.enabled);
         manager.set_template_updates_enabled(true);
-        manager.update_pipe_from_store("test-task", "---\nschedule: manual\n---\nReplacement", "test-task", 2).await.unwrap();
+        manager
+            .update_pipe_from_store(
+                "test-task",
+                "---\nschedule: manual\n---\nReplacement",
+                "test-task",
+                2,
+            )
+            .await
+            .unwrap();
         assert_ne!(std::fs::read(&file).unwrap(), before);
     }
 
@@ -10991,18 +11227,35 @@ mod tests {
         let mut manager = PipeManager::new(dir.path().to_path_buf(), HashMap::new(), None, 0);
         manager.set_template_updates_enabled(false);
         let original = pipe_source(false, "Original");
-        manager.install_pipe_from_store(&original, "new-task", 1).await.unwrap();
+        manager
+            .install_pipe_from_store(&original, "new-task", 1)
+            .await
+            .unwrap();
         let file = dir.path().join("new-task/pipe.md");
         let before = std::fs::read(&file).unwrap();
-        assert!(manager.install_pipe_from_store(&pipe_source(false, "Replacement"), "new-task", 2).await.is_err());
+        assert!(manager
+            .install_pipe_from_store(&pipe_source(false, "Replacement"), "new-task", 2)
+            .await
+            .is_err());
         assert_eq!(std::fs::read(&file).unwrap(), before);
         // Even an unparseable local file must never be treated as a new install.
         std::fs::write(&file, "manually maintained").unwrap();
-        assert!(manager.install_pipe_from_store(&original, "new-task", 2).await.is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "manually maintained");
+        assert!(manager
+            .install_pipe_from_store(&original, "new-task", 2)
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "manually maintained"
+        );
         manager.set_template_updates_enabled(true);
-        manager.install_pipe_from_store(&original, "new-task", 2).await.unwrap();
-        assert!(std::fs::read_to_string(&file).unwrap().contains("installed_version: 2"));
+        manager
+            .install_pipe_from_store(&original, "new-task", 2)
+            .await
+            .unwrap();
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("installed_version: 2"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11018,14 +11271,18 @@ mod tests {
             let barrier = barrier.clone();
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                let result = manager.install_pipe_from_store(&pipe_source(false, body), "same-task", 1).await;
+                let result = manager
+                    .install_pipe_from_store(&pipe_source(false, body), "same-task", 1)
+                    .await;
                 (body, result)
             }));
         }
         let mut winners = Vec::new();
         for task in tasks {
             let (body, result) = task.await.unwrap();
-            if result.is_ok() { winners.push(body); }
+            if result.is_ok() {
+                winners.push(body);
+            }
         }
         assert_eq!(winners.len(), 1);
         let content = std::fs::read_to_string(dir.path().join("same-task/pipe.md")).unwrap();
@@ -12213,6 +12470,92 @@ mod tests {
             7,
             "human schedule must encode the local hour, not a UTC-shifted hour"
         );
+    }
+
+    #[test]
+    fn personal_chat_resolution_never_bootstraps_or_falls_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        std::fs::create_dir_all(&pipes_dir).unwrap();
+        for id in [None, Some("default"), Some("auto"), Some("missing")] {
+            assert!(resolve_local_chat_preset_for(&pipes_dir, id, true).is_err());
+            assert!(!temp.path().join("store.bin").exists());
+        }
+        let bytes = serde_json::to_vec(&serde_json::json!({"settings":{"aiPresets":[{
+            "id":"astra", "defaultPreset":true, "provider":"custom",
+            "model":"gpt-6-astra", "url":"http://127.0.0.1:8787/v1", "apiKey":"synthetic"
+        }]}}))
+        .unwrap();
+        std::fs::write(temp.path().join("store.bin"), &bytes).unwrap();
+        for id in [
+            None,
+            Some(""),
+            Some("default"),
+            Some("auto"),
+            Some("missing"),
+        ] {
+            assert!(resolve_local_chat_preset_for(&pipes_dir, id, true).is_err());
+        }
+        let preset = resolve_local_chat_preset_for(&pipes_dir, Some("astra"), true).unwrap();
+        assert_eq!(preset.model, "gpt-6-astra");
+        assert_eq!(preset.api_key.as_deref(), Some("synthetic"));
+        // Ordinary chat still falls back to the saved default for stale IDs.
+        assert_eq!(
+            resolve_local_chat_preset_for(&pipes_dir, Some("missing"), false)
+                .unwrap()
+                .model,
+            "gpt-6-astra"
+        );
+        assert_eq!(std::fs::read(temp.path().join("store.bin")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn personal_preset_validation_precedes_oauth_and_rejects_executor_fields() {
+        let valid = serde_json::json!({"provider":"custom", "model":"gpt-6-astra",
+            "url":"http://127.0.0.1:8787/v1", "apiKey":"synthetic"});
+        assert!(
+            resolved_preset_from_value(&valid, true, || panic!("OAuth must not run")).is_some()
+        );
+        for (field, value) in [
+            ("provider", serde_json::json!("openai-chatgpt")),
+            ("provider", serde_json::json!("screenpipe-cloud")),
+            ("model", serde_json::json!("auto")),
+            ("url", serde_json::json!("https://example.invalid/v1")),
+            ("executor", serde_json::json!("pi")),
+            ("executor", serde_json::json!({"invalid":"type"})),
+            ("executorConfig", serde_json::json!({})),
+            ("acpAgent", serde_json::json!({"id":"agent"})),
+        ] {
+            let mut stale = valid.clone();
+            stale[field] = value;
+            assert!(
+                resolved_preset_from_value(&stale, true, || panic!("OAuth must not run")).is_none()
+            );
+            stale.as_object_mut().unwrap().remove("apiKey");
+            assert!(
+                resolved_preset_from_value(&stale, true, || panic!("OAuth must not run")).is_none()
+            );
+        }
+        let oauth = serde_json::json!({"provider":"openai-chatgpt", "model":"legacy"});
+        let ordinary =
+            resolved_preset_from_value(&oauth, false, || Some("refreshed-synthetic".into()))
+                .unwrap();
+        assert_eq!(ordinary.api_key.as_deref(), Some("refreshed-synthetic"));
+    }
+
+    #[test]
+    fn personal_chat_resolution_rejects_corrupt_or_stale_stores_without_rewriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        for bytes in [
+            b"not json".as_slice(),
+            b"{}",
+            b"{\"settings\":{\"aiPresets\":[]}}",
+        ] {
+            std::fs::write(temp.path().join("store.bin"), bytes).unwrap();
+            assert!(resolve_local_chat_preset_for(&pipes_dir, Some("astra"), true).is_err());
+            assert_eq!(std::fs::read(temp.path().join("store.bin")).unwrap(), bytes);
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //!
 //! Manages the pi coding agent via RPC mode (stdin/stdout JSON protocol).
 
+use screenpipe_core::agents::launch_error::LaunchError;
 use screenpipe_core::agents::pi::{
     apply_custom_provider_compat, screenpipe_cloud_models, PI_AI_PACKAGE, PI_NAMESPACE_DIR,
     PI_PACKAGE, REQUIRED_PI_EXTENSION_PACKAGE, SCREENPIPE_API_URL, TINFOIL_SDK_VERSION,
@@ -1507,7 +1508,8 @@ fn bun_command(bun: &str) -> Command {
 
 fn run_command_output(mut cmd: Command) -> Result<Output, String> {
     apply_no_window(&mut cmd);
-    cmd.output().map_err(|e| format!("failed to spawn: {}", e))
+    cmd.output()
+        .map_err(|error| LaunchError::new(cmd.get_program(), error).to_string())
 }
 
 fn format_install_failure(tool: &str, output: &Output) -> String {
@@ -1602,6 +1604,11 @@ fn verify_pi_package_install(install_dir: &Path) -> Result<(), String> {
 /// runtime with `Cannot find package '<dep>'` until node_modules is cleared.
 /// Both cases need the same self-heal, so treat them the same.
 fn install_failure_is_self_healable(install_dir: &Path, error: &str) -> bool {
+    // A launch error is not installer output, even when its executable path
+    // contains words that would otherwise match a repairable install failure.
+    if error.starts_with("could not spawn bun:") {
+        return false;
+    }
     if error.contains("dependency verification failed") {
         return true;
     }
@@ -3913,9 +3920,12 @@ pub async fn pi_start_inner(
     }
 
     // Spawn process
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn pi: {}", e))?;
+    let mut child = cmd.spawn().map_err(|error| {
+        format!(
+            "Failed to spawn pi: {}",
+            LaunchError::new(cmd.get_program(), error)
+        )
+    })?;
 
     let pid = child.id();
     info!("pi_start stage=process_spawned session='{}' pid={}", sid, pid);
@@ -5249,9 +5259,12 @@ pub async fn pi_acp_probe_agent(app: AppHandle, agent: AcpAgentConfig) -> Result
         cmd.env("SCREENPIPE_ACP_COMMAND", command);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("probe spawn failed: {e}"))?;
+    let mut child = cmd.spawn().map_err(|error| {
+        format!(
+            "probe spawn failed: {}",
+            LaunchError::new(cmd.as_std().get_program(), error)
+        )
+    })?;
     let stdout = child.stdout.take().ok_or("probe stdout unavailable")?;
     use tokio::io::AsyncBufReadExt as _;
     let mut lines = tokio::io::BufReader::new(stdout).lines();
@@ -6181,7 +6194,10 @@ fn prewarm_screenpipe_mcp(bun: &str) {
                 }
             }
         }
-        Err(e) => warn!("screenpipe-mcp prewarm could not spawn bun: {}", e),
+        Err(error) => warn!(
+            "screenpipe-mcp prewarm could not spawn bun: {}",
+            LaunchError::new(cmd.get_program(), error)
+        ),
     }
 }
 
@@ -7448,6 +7464,26 @@ error: InstallFailed extracting tarball"#;
             "EBUSY: failed copying files from cache to destination for package @aws-sdk/nested-clients";
 
         assert!(super::should_retry_install_with_npm(stderr));
+    }
+
+    #[test]
+    fn launch_failure_diagnostics_do_not_trigger_install_self_healing() {
+        let temp = tempfile::tempdir().unwrap();
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::Other,
+        ] {
+            // These words in an executable path are not installer output.
+            let error = super::LaunchError::new(
+                std::ffi::OsStr::new("runtime/eperm/dependency verification failed/bun.exe"),
+                std::io::Error::from(kind),
+            );
+            assert!(!super::install_failure_is_self_healable(
+                temp.path(),
+                &format!("could not spawn bun: {error}"),
+            ));
+        }
     }
 
     #[test]
