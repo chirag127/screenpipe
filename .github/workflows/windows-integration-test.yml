@@ -216,14 +216,25 @@ jobs:
     - name: Download ONNX Runtime (CPU)
       shell: pwsh
       run: |
-        $url = "https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-win-x64-1.24.2.zip"
-        $zipFile = "onnxruntime-win-x64-1.24.2.zip"
-        $extractDir = "apps/screenpipe-app-tauri/src-tauri/onnxruntime-win-x64-1.24.2"
+        $ErrorActionPreference = 'Stop'
+        # Pin the official NuGet package by checksum.
+        $url = 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.2/microsoft.ml.onnxruntime.1.24.2.nupkg'
+        $downloadDir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+        New-Item -ItemType Directory -Path $downloadDir | Out-Null
+        $zipFile = Join-Path $downloadDir 'onnxruntime.zip'
         Invoke-WebRequest -Uri $url -OutFile $zipFile
+        $expectedSha256 = '782564d3d68e87269ea1812cc94710ad06fe014faf093f01a6f89d0bd58719d3'
+        if ((Get-FileHash $zipFile -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedSha256) {
+          throw 'ONNX Runtime package checksum mismatch'
+        }
+        Expand-Archive -LiteralPath $zipFile -DestinationPath "$downloadDir/package"
+        $extractDir = 'apps/screenpipe-app-tauri/src-tauri/onnxruntime-win-x64-1.24.2/lib'
         if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
-        7z x $zipFile -o"apps/screenpipe-app-tauri/src-tauri/" -y
-        if ($LASTEXITCODE -ne 0) { throw "Failed to extract Windows x64 ONNX Runtime (7-Zip exit $LASTEXITCODE)" }
-        $libDir = (Resolve-Path (Join-Path $extractDir "lib")).Path
+        New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+        Copy-Item -LiteralPath "$downloadDir/package/runtimes/win-x64/native/onnxruntime.dll" -Destination $extractDir
+        Copy-Item -LiteralPath "$downloadDir/package/runtimes/win-x64/native/onnxruntime.lib" -Destination $extractDir
+        Copy-Item -LiteralPath "$downloadDir/package/runtimes/win-x64/native/onnxruntime_providers_shared.dll" -Destination $extractDir
+        $libDir = (Resolve-Path $extractDir).Path
         foreach ($name in @("onnxruntime.dll", "onnxruntime.lib")) {
           $file = Join-Path $libDir $name
           if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -eq 0) {
