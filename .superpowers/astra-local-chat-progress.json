@@ -1,0 +1,13 @@
+{
+  "scope": "Tasks 3–4 bounded slice: shared policy and engine preset-backed local chat only",
+  "status": "source_slice_implemented_native_verification_blocked",
+  "native_tests": "UNTESTED: prerequisite check found cl missing, LIBCLANG_PRESENT=False, WindowsSdkDir_PRESENT=False; no denied binary retry or native compilation fallback",
+  "rulings": [
+    "Use a distinct Enterprise-package compile feature, not core enterprise-build (enabled by ordinary desktop enterprise-support).",
+    "Native red/green cannot execute on this environment; tests will be written first but implementation remains unverified source, not completed TDD.",
+    "Task-specific JSON progress instead of a report Markdown file; preserve other workspaces."
+  ],
+  "covered": [],
+  "uncovered": ["Pi/ACP sessions", "activities", "suggestions", "workflow runtime", "manual and scheduled pipe execution", "classifier", "hosted generative routes", "live runtime and Windows acceptance"],
+  "checks": []
+}

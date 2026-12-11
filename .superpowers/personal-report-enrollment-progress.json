@@ -1,0 +1,14 @@
+{
+  "task": "personal-report-enrollment-2026-12-05",
+  "status": "partial_source_slice_native_validation_blocked",
+  "scope": "Five personal reports on the existing scheduler; no installed data changes or live inference",
+  "native_validation": "Blocked: cl missing, LIBCLANG_PRESENT=False, WindowsSdkDir_PRESENT=False. No native compilation attempted; no observed Rust RED/GREEN.",
+  "rulings": [
+    "Use an in-memory enrollment overlay for trusted bundled templates, never rewrite installed manifests or per-device overrides.",
+    "Require saved settings.personalReports with exact presetId and disclosureVersion=1; never infer disclosure consent from provider credentials. The consent/settings UI is outside this bounded source slice.",
+    "Existing modified or older templates are preserved, not automatically migrated; migration preview remains outstanding.",
+    "Use task-specific JSON progress; preserve other agents' ledgers, policy and preset work. No commits or ref changes."
+  ],
+  "checks": [],
+  "outstanding": ["Complete source integration and static checks", "Execute synthetic Rust enrollment and scheduler integration tests on supported toolchain", "Saved scoped disclosure UX", "Generated report evidence evaluations", "Native deployment acceptance"]
+}

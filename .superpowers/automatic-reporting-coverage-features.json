@@ -1,0 +1,23 @@
+{
+  "task": "automatic-reporting-coverage-2026-12-05",
+  "scope": "Source and offline fixtures only; no installed pipes, live history, or inference",
+  "features": [
+    { "name": "automatic-personal-reporting", "passes": false, "status": "Requirements and local-time defaults documented; enrollment, strict provider binding, bounded retry and scheduler integration not implemented or verified." },
+    { "name": "truthful-existing-recording-evidence", "passes": false, "status": "Source wired to Recording settings; 13 focused offline tests passed. Full interval coverage, durable cause history and native/browser runtime verification remain incomplete." }
+  ],
+  "verification": {
+    "focused": "bun run test:vitest components/settings/recording-evidence.test.tsx lib/recording-evidence.test.ts: 13 passed after observed RED assertions",
+    "typecheck": "bun run typecheck: passed",
+    "effects_lint": "bun run lint:effects: 0 errors, 536 warnings",
+    "vitest_suite": "bun run test: 6945 passed, 18 failed, 1 skipped; failures in activity-ledger, workflow-loading and workflow-run-progress; Bun stage not reached",
+    "bun_suite": "bun run test:bun: 429 passed, 4 failed; quality audit timeout, two macOS sidecar cases and ORT symlink EPERM",
+    "frontend_build": "Frontend build log records successful static export with warnings; exact invoking command unavailable in restored tool history",
+    "review": "Self-review only; no independent reviewer available. Evidence presence is not duration, device coverage, media readiness or a historical cause diagnosis. Existing activity-summary still performs other aggregate queries even with optional fields disabled; overhead is unmeasured."
+  },
+  "rulings": [
+    "Reuse scheduler recurrence, ownership and sequential scheduled capacity; do not replace scheduler.",
+    "Existing coverage sampler is process-local and includes warmup/dedup; it cannot establish persisted historical coverage or reasons.",
+    "Preserve installed manifests, per-device disables, deleted-task tombstones and update-policy guards.",
+    "Native verification remains blocked by previously reported Windows policy failures; do not repeat or bypass them."
+  ]
+}
