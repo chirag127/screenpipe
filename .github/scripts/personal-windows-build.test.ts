@@ -118,3 +118,21 @@ test('workflow automatically builds main in the fork with read-only queued build
   expect(commands).not.toMatch(/cargo build|cargo test|gh release|git push|latest\.json/);
   expect(job.steps.find((s: any) => s.uses === 'actions/upload-artifact@v4').with['if-no-files-found']).toBe('error');
 });
+
+test('daily upstream sync merges only upstream main into fork main and never publishes', () => {
+  const workflow = Bun.YAML.parse(readFileSync(resolve(import.meta.dir, '../workflows/personal-upstream-sync.yml'), 'utf8')) as any;
+  expect(workflow.on.schedule).toHaveLength(1);
+  expect(workflow.on.workflow_dispatch).toBeDefined();
+  expect(workflow.permissions).toEqual({ contents: 'read', issues: 'write' });
+  const job = workflow.jobs.sync;
+  expect(job.if).toContain("github.repository == 'chirag127/screenpipe'");
+  const checkout = job.steps.find((s: any) => s.uses === 'actions/checkout@v4');
+  expect(checkout.with.ref).toBe('main');
+  expect(checkout.with.token).toBe('${{ secrets.UPSTREAM_SYNC_PAT }}');
+  const commands = job.steps.map((s: any) => s.run ?? '').join('\n');
+  expect(commands).toContain('https://github.com/screenpipe/screenpipe.git');
+  expect(commands).toContain('git merge --no-ff --no-edit');
+  expect(commands).toContain('git merge --abort');
+  expect(commands).toContain('git push origin HEAD:main');
+  expect(commands).not.toMatch(/--force|-f\b|reset --hard|gh release|latest\.json|app-v/);
+});

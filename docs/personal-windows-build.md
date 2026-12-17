@@ -143,6 +143,24 @@ storage/billing policy before dispatch. The successful remote run demonstrated
 build feasibility for its revision; a cold build or a different revision may still
 exceed runner disk or the 180-minute budget.
 
+## Upstream sync
+
+The fork-only **Personal upstream sync** workflow runs daily at 03:17 UTC and
+on manual dispatch. It merges `screenpipe/screenpipe` `main` into this fork's
+`main` with a merge commit and pushes it. It never force-pushes, rewrites
+history, or publishes anything.
+
+It needs repository secret `UPSTREAM_SYNC_PAT`. Use a fine-grained token for
+`chirag127/screenpipe` only, with Contents: read and write and Workflows: read
+and write. The default `GITHUB_TOKEN` cannot be used: it cannot push upstream
+changes to `.github/workflows/`, and its pushes do not start the
+**Personal Windows build**. Without the secret the sync fails with a clear error.
+
+If the merge conflicts, nothing is pushed. The workflow opens one issue titled
+`Upstream sync conflict` (later conflicts add a comment) that lists the files.
+Resolve locally with `git fetch upstream && git merge upstream/main`, keep the
+personal-local-build checks, run the tests, and push.
+
 ## Local support validation (no native builds)
 
 From the repository root:
