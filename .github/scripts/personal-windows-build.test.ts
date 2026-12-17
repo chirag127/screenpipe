@@ -119,6 +119,21 @@ test('workflow automatically builds main in the fork with read-only queued build
   expect(job.steps.find((s: any) => s.uses === 'actions/upload-artifact@v4').with['if-no-files-found']).toBe('error');
 });
 
+test('install test runs after successful builds with read-only permissions and never publishes', () => {
+  const workflow = Bun.YAML.parse(readFileSync(resolve(import.meta.dir, '../workflows/personal-windows-install-test.yml'), 'utf8')) as any;
+  expect(workflow.on.workflow_run.workflows).toEqual(['Personal Windows build']);
+  expect(workflow.permissions).toEqual({ contents: 'read', actions: 'read' });
+  const job = workflow.jobs['install-test'];
+  expect(job.if).toContain("github.repository == 'chirag127/screenpipe'");
+  expect(job.if).toContain("conclusion == 'success'");
+  expect(job['runs-on']).toBe('windows-2022');
+  const commands = job.steps.map((s: any) => s.run ?? '').join('\n');
+  expect(commands).toContain('verify-personal-artifact.ts');
+  expect(commands).toContain("-ArgumentList '/S'");
+  expect(commands).toContain('3030/search');
+  expect(commands).not.toMatch(/gh release|git push|latest\.json|app-v/);
+});
+
 test('daily upstream sync merges only upstream main into fork main and never publishes', () => {
   const workflow = Bun.YAML.parse(readFileSync(resolve(import.meta.dir, '../workflows/personal-upstream-sync.yml'), 'utf8')) as any;
   expect(workflow.on.schedule).toHaveLength(1);
