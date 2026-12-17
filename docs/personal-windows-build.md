@@ -40,7 +40,11 @@ selects `custom-protocol,qwen3-asr,parakeet`, without official, enterprise or
 persistence features. Personal policy flags apply to both native and frontend
 builds; the frontend is rebuilt rather than accepting a shared release snapshot.
 
-The job runs frontend tests and native tests before uploading anything. Download
+The job runs as two parallel matrix legs on separate runners: `test` runs the
+frontend and native tests, and `installer` builds and uploads the installer.
+sccache stores compile results in the GitHub Actions cache
+(`SCCACHE_GHA_ENABLED`), so unchanged crates are reused between runs. Delivery
+and the install test start only when both legs succeed. Download
 `personal-windows-x64-<full source SHA>` from the successful run's Artifacts
 section within three days. The artifact contains an **unsigned optimized release
 NSIS installer**, `source.json`, and `SHA256SUMS`, not a portable runtime directory.

@@ -258,11 +258,21 @@ async fn cancelled_grouped_query_releases_worker_and_capture_can_continue() {
     let db = Arc::new(database(&root, false, 1).await);
     db.execute_raw_sql_write("INSERT INTO frames(id,timestamp,device_name,browser_url,full_text) VALUES(1,'2026-12-05T12:00:00+00:00','a','','needle')").await.unwrap();
     let mut connection = db.pool.acquire().await.unwrap();
+    // Read connections enable query_only (and mode=ro off macOS); lift it
+    // only while installing this fixture's TEMP view.
+    sqlx::query("PRAGMA query_only=OFF")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
     sqlx::query("CREATE TEMP VIEW frames AS SELECT id,
         (WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000000)
          SELECT printf('%s',sum(i)) FROM n) AS timestamp,
         device_name,browser_url,app_name,window_name,full_text,text_json,accessibility_tree_json,text_source,accessibility_text
         FROM main.frames").execute(&mut *connection).await.unwrap();
+    sqlx::query("PRAGMA query_only=ON")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
     drop(connection);
     let reader = Arc::clone(&db);
     let task = tokio::spawn(async move {
@@ -288,7 +298,9 @@ async fn cancelled_grouped_query_releases_worker_and_capture_can_continue() {
     assert!(matches!(task.await, Err(e) if e.is_cancelled()));
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut connection = db.pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA query_only=OFF").execute(&mut *connection).await.unwrap();
         sqlx::query("DROP VIEW temp.frames").execute(&mut *connection).await.unwrap();
+        sqlx::query("PRAGMA query_only=ON").execute(&mut *connection).await.unwrap();
         // A leaked cancellation handler interrupts this subsequent statement.
         let sum: i64 = sqlx::query_scalar("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000) SELECT sum(i) FROM n")
             .fetch_one(&mut *connection).await.unwrap();

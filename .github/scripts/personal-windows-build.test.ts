@@ -119,6 +119,17 @@ test('workflow automatically builds main in the fork with read-only queued build
   expect(job.steps.find((s: any) => s.uses === 'actions/upload-artifact@v4').with['if-no-files-found']).toBe('error');
 });
 
+test('tests and installer run as parallel legs with a persistent compile cache', () => {
+  const workflow = Bun.YAML.parse(readFileSync(resolve(import.meta.dir, '../workflows/personal-windows-build.yml'), 'utf8')) as any;
+  const job = workflow.jobs.build;
+  expect(job.strategy.matrix.task).toEqual(['test', 'installer']);
+  expect(job.env.SCCACHE_GHA_ENABLED).toBe('true');
+  const step = (run: string) => job.steps.find((s: any) => s.run === run);
+  expect(step('bun run test:tauri').if).toBe("matrix.task == 'test'");
+  expect(step('bun run build:personal-installer').if).toBe("matrix.task == 'installer'");
+  expect(job.steps.find((s: any) => s.uses === 'actions/upload-artifact@v4').if).toBe("matrix.task == 'installer'");
+});
+
 test('install test runs after successful builds with read-only permissions and never publishes', () => {
   const workflow = Bun.YAML.parse(readFileSync(resolve(import.meta.dir, '../workflows/personal-windows-install-test.yml'), 'utf8')) as any;
   expect(workflow.on.workflow_run.workflows).toEqual(['Personal Windows build']);

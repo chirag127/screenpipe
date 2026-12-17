@@ -110,6 +110,11 @@ jobs:
             $exe = (Get-ChildItem $env:INSTALL_DIR -Filter *.exe | Where-Object Name -notmatch '^(uninstall|bun|ffmpeg|ffprobe)' | Select-Object -First 1).FullName
           }
           "launching $exe" | Tee-Object "$env:EVIDENCE\launch.txt"
+          # The local API requires a key; SCREENPIPE_API_KEY has top priority.
+          $key = "sp-ci-" + [guid]::NewGuid().ToString('N').Substring(0, 16)
+          "::add-mask::$key"
+          "SCREENPIPE_API_KEY=$key" >> $env:GITHUB_ENV
+          $env:SCREENPIPE_API_KEY = $key
           $env:SCREENPIPE_SKIP_ONBOARDING = '1'
           Start-Process -FilePath $exe
           $deadline = (Get-Date).AddMinutes(6)
@@ -134,7 +139,7 @@ jobs:
           $h | ConvertTo-Json -Depth 6 | Set-Content "$env:EVIDENCE\health-after-capture.json"
           "frame_status=$($h.frame_status) last_frame=$($h.last_frame_timestamp) audio_status=$($h.audio_status)"
           if (-not $h.last_frame_timestamp) { throw "no screen frame was captured" }
-          $s = Invoke-RestMethod "http://127.0.0.1:3030/search?limit=5" -TimeoutSec 30
+          $s = Invoke-RestMethod "http://127.0.0.1:3030/search?limit=5" -TimeoutSec 30 -Headers @{ Authorization = "Bearer $env:SCREENPIPE_API_KEY" }
           $s | ConvertTo-Json -Depth 4 | Set-Content "$env:EVIDENCE\search.json"
           "search results=$($s.data.Count) total=$($s.pagination.total)"
           if ($s.data.Count -lt 1) { throw "search returned no captured content" }

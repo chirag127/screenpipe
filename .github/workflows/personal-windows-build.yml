@@ -15,8 +15,17 @@ jobs:
     if: github.repository == 'chirag127/screenpipe' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 180
+    # Tests and the installer build run in parallel on separate free runners.
+    # Delivery and the install test still need the whole workflow to succeed.
+    strategy:
+      fail-fast: true
+      matrix:
+        task: [test, installer]
+    name: ${{ matrix.task }}
     env:
       SCREENPIPE_PERSONAL_LOCAL_BUILD: '1'
+      # Persist sccache entries in the GitHub Actions cache between runs.
+      SCCACHE_GHA_ENABLED: 'true'
       CI: 'true'
       CARGO_INCREMENTAL: '0'
       # whisper-rs-sys forwards CMAKE_* to CMake; embed MSVC debug info instead of sharing compiler PDBs.
@@ -62,15 +71,18 @@ jobs:
       - name: Validate build support
         run: bun test ./.github/scripts/personal-windows-build.test.ts ./.github/scripts/verify-personal-artifact.test.ts ./.github/scripts/personal-release.test.ts ./apps/screenpipe-app-tauri/scripts/personal-installer.test.ts ./apps/screenpipe-app-tauri/scripts/native-build-queue.test.ts ./apps/screenpipe-app-tauri/scripts/native_dependency_cache.test.js
       - name: Frontend tests
+        if: matrix.task == 'test'
         working-directory: apps/screenpipe-app-tauri
         run: bun run test
       - name: Native tests through supported queue
+        if: matrix.task == 'test'
         working-directory: apps/screenpipe-app-tauri
         env:
           # libsamplerate-sys expects the MSVC library under build/<profile>.
           CMAKE_GENERATOR: 'Ninja Multi-Config'
         run: bun run test:tauri
       - name: Build personal release installer through supported queue
+        if: matrix.task == 'installer'
         working-directory: apps/screenpipe-app-tauri
         env:
           CMAKE_GENERATOR: 'Ninja Multi-Config'
@@ -78,8 +90,10 @@ jobs:
           CMAKE_CONFIGURATION_TYPES: 'Debug;Release;RelWithDebInfo;MinSizeRel'
         run: bun run build:personal-installer
       - name: Stage runtime and source manifest
+        if: matrix.task == 'installer'
         run: bun .github/scripts/personal-windows-artifact.ts
       - uses: actions/upload-artifact@v4
+        if: matrix.task == 'installer'
         with:
           name: personal-windows-x64-${{ github.sha }}
           path: personal-windows-artifact/
