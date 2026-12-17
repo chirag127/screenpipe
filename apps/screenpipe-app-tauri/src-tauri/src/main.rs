@@ -1057,6 +1057,8 @@ async fn main() {
         is_starting_capture: Arc::new(AtomicBool::new(false)),
         last_spawn_epoch: Arc::new(AtomicU64::new(0)),
         wants_recording: Arc::new(AtomicBool::new(false)),
+        pause_reminder: Default::default(),
+        reminder_attempt: Default::default(),
         deferred_account_start: Default::default(),
         #[cfg(feature = "enterprise-support")]
         authorization_recovery: Default::default(),
@@ -1076,6 +1078,7 @@ async fn main() {
                 personal_local_build()
             ))
             .build())
+        .register_uri_scheme_protocol("pause-reminder", recording::pause_reminder::panel::document)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_http::init())
@@ -2199,16 +2202,20 @@ async fn main() {
 
                             crate::recording::notify_audio_engine_fallback(&store_clone);
 
-                            let resumed_migration = match crate::storage_migration::resume_before_startup(
-                                &app_for_server,
-                                &app_for_server.state::<recording::RecordingState>(),
-                            ).await {
-                                Ok(resumed) => resumed,
-                                Err(error) => {
-                                    crate::health::set_boot_error(&error);
-                                    crate::health::set_recording_status(crate::health::RecordingStatus::Error);
-                                    is_starting_clone.store(false, std::sync::atomic::Ordering::SeqCst);
-                                    return;
+                            let resumed_migration = if capture_session::CaptureSession::wants_raw_only() {
+                                None
+                            } else {
+                                match crate::storage_migration::resume_before_startup(
+                                    &app_for_server,
+                                    &app_for_server.state::<recording::RecordingState>(),
+                                ).await {
+                                    Ok(resumed) => resumed,
+                                    Err(error) => {
+                                        crate::health::set_boot_error(&error);
+                                        crate::health::set_recording_status(crate::health::RecordingStatus::Error);
+                                        is_starting_clone.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        return;
+                                    }
                                 }
                             };
 
@@ -2221,6 +2228,17 @@ async fn main() {
                                 &wants_recording,
                             )
                             .await;
+                            if capture_session::CaptureSession::wants_raw_only() {
+                                info!("Raw-only capture active at startup; skipping SQLite server");
+                                crate::health::set_boot_phase("ready", None);
+                                is_starting_clone
+                                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                                drop(lifecycle_guard);
+                                if let Some(shutdown) = raw_shutdown {
+                                    let _ = shutdown.await;
+                                }
+                                return;
+                            }
                             let (runtime_lifetime, runtime_finished) = tokio::sync::oneshot::channel();
                             let server = match server_core::ServerCore::start(
                                 &config,
@@ -2433,6 +2451,7 @@ async fn main() {
                 ) {
                     Ok(analytics_manager) => {
                         app.manage(analytics_manager);
+                        recording::pause_reminder::start_sampling(app.handle().clone());
                     }
                     Err(e) => {
                         error!("Failed to start analytics: {}", e);

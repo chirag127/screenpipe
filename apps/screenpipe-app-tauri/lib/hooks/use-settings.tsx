@@ -37,6 +37,7 @@ import type {
 import { type FontSize, applyFontSize } from "@/lib/utils/font-size";
 import {
 	applyManagedOverrides,
+	isAdditiveExclusion,
 	type ManagedSettingValue,
 } from "./managed-settings";
 import {
@@ -487,6 +488,9 @@ export type Settings = SettingsStore & {
 		/** Pipe names that still notify while snoozed / in quiet hours (Slack-VIP
 		 *  pattern). A hard master-off still silences them. */
 		allowDuringPause?: string[];
+		recordingPauseReminders?: boolean;
+		recordingPauseMinutes?: 30 | 60 | 120 | 240;
+		recordingPauseDelivery?: "automatic" | "floating" | "system" | "tray";
 		captureStalls: boolean;
 		appUpdates: boolean;
 		pipeNotifications: boolean;
@@ -1425,7 +1429,7 @@ function createSettingsStore() {
 			const managedValues = await activeManagedValues(settings);
 			if (managedValues) {
 				const managedChanged = Object.entries(managedValues).some(
-					([key, value]) => JSON.stringify(settings[key]) !== JSON.stringify(value)
+					([key, value]) => !isAdditiveExclusion(key) && JSON.stringify(settings[key]) !== JSON.stringify(value)
 				);
 				if (managedChanged) {
 					Object.assign(settings, applyManagedOverrides(settings, managedValues));
@@ -2043,6 +2047,11 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 		};
 		try {
 			const requestStartedAt = Date.now();
+			let effectiveDeviceId = settingsRef.current.deviceId?.trim() || "";
+			if (!effectiveDeviceId && typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+				effectiveDeviceId = crypto.randomUUID();
+				settingsRef.current.deviceId = effectiveDeviceId;
+			}
 			const response = await fetch(
 				screenpipeWebUrl("/api/user", "https://screenpipe.com"),
 				{
@@ -2058,9 +2067,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 						token,
 						prefer_workspace: true,
 						...(verify ? { verify: true } : {}),
-						...(settingsRef.current.deviceId
-							? { device_id: settingsRef.current.deviceId }
-							: {}),
+						...(effectiveDeviceId ? { device_id: effectiveDeviceId } : {}),
 						...(options?.claimDevice ? { claim_device: true } : {}),
 					}),
 				},

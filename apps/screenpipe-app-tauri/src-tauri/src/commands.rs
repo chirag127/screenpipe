@@ -166,9 +166,11 @@ mod tests {
 
     #[test]
     fn shortcut_overlay_respects_app_visibility_policy() {
-        assert!(suppress_shortcut_overlay_for_policy(true, false));
-        assert!(!suppress_shortcut_overlay_for_policy(false, false));
-        assert!(!suppress_shortcut_overlay_for_policy(true, true));
+        assert!(suppress_shortcut_overlay_for_policy(true, false, false));
+        assert!(!suppress_shortcut_overlay_for_policy(false, false, false));
+        assert!(suppress_shortcut_overlay_for_policy(false, true, false));
+        assert!(!suppress_shortcut_overlay_for_policy(true, true, true));
+        assert!(!suppress_shortcut_overlay_for_policy(true, false, true));
     }
 
     #[test]
@@ -3326,7 +3328,7 @@ pub async fn set_onboarding_step(app_handle: tauri::AppHandle, step: String) -> 
 
     if !crate::personal_local_build() && !crate::should_skip_onboarding() && step == TRIAL_ACTIVATION_PAYWALL_STEP {
         let state = app_handle.state::<crate::recording::RecordingState>();
-        crate::recording::stop_capture(state, app_handle.clone()).await?;
+        crate::recording::stop_capture_with_reason(state, app_handle.clone(), "manual_pause").await?;
         let _ = app_handle.emit("trial-activation-state", "paywall");
     } else if step == TRIAL_ACTIVATION_UNLOCKED_STEP
         && previous_step.as_deref() == Some(TRIAL_ACTIVATION_PAYWALL_STEP)
@@ -3797,13 +3799,18 @@ pub async fn show_shortcut_reminder(
     show_shortcut_reminder_impl(app_handle, true, true).await
 }
 
-fn suppress_shortcut_overlay_for_policy(app_ui_hidden: bool, simplified_ui: bool) -> bool {
-    app_ui_hidden && !simplified_ui
+fn suppress_shortcut_overlay_for_policy(
+    app_ui_hidden: bool,
+    dormant: bool,
+    simplified_ui: bool,
+) -> bool {
+    (app_ui_hidden || dormant) && !simplified_ui
 }
 
 pub(crate) fn shortcut_overlay_suppressed_by_policy() -> bool {
     suppress_shortcut_overlay_for_policy(
         crate::enterprise_policy::is_app_ui_hidden(),
+        crate::headless::is_dormant(),
         crate::enterprise_policy::is_simplified_ui(),
     )
 }
@@ -3927,7 +3934,7 @@ pub(crate) async fn show_shortcut_reminder_impl(
                 }
             }
             let native_payload = serde_json::Value::Object(map).to_string();
-            // A managed policy can arrive while the native overlay waits for the engine.
+            // Policy or another Quit can hide the UI while we wait for the engine.
             if shortcut_overlay_suppressed_by_policy() {
                 return Ok(());
             }
@@ -4367,6 +4374,7 @@ pub(crate) fn notification_belongs_to_overlay(notification_type: Option<&str>) -
 /// Join and open-note cards share the same logical bounds on every surface.
 const MEETING_CARD_WIDTH: f64 = 460.0;
 const MEETING_CARD_HEIGHT: f64 = 124.0;
+const MEETING_OVERLAP_PEEK: f64 = 5.0;
 
 fn shortcut_overlay_scale(size: &str) -> f64 {
     match size {
@@ -4376,16 +4384,16 @@ fn shortcut_overlay_scale(size: &str) -> f64 {
     }
 }
 
-fn meeting_notification_card_size(scale: f64) -> (f64, f64) {
+fn meeting_notification_card_size(scale: f64, overlap_count: usize) -> (f64, f64) {
     (
         MEETING_CARD_WIDTH * scale,
-        MEETING_CARD_HEIGHT * scale,
+        (MEETING_CARD_HEIGHT + MEETING_OVERLAP_PEEK * overlap_count as f64) * scale,
     )
 }
 
 #[cfg(test)]
 fn meeting_join_notification_size(scale: f64) -> (f64, f64) {
-    meeting_notification_card_size(scale)
+    meeting_notification_card_size(scale, 0)
 }
 
 fn meeting_notification_card_payload(payload: &str, scale: f64) -> String {
@@ -4401,6 +4409,19 @@ fn meeting_notification_card_payload(payload: &str, scale: f64) -> String {
 #[cfg(test)]
 fn meeting_join_notification_payload(payload: &str, scale: f64) -> String {
     meeting_notification_card_payload(payload, scale)
+}
+
+fn meeting_overlap_count(payload: &str) -> usize {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return 0;
+    };
+    value["actions"].as_array()
+        .and_then(|actions| actions.iter().find(|action| action["type"] == "meeting_join" && action["url"].as_str().is_some_and(|url| !url.is_empty())))
+        .and_then(|join| join["overlappingMeetings"].as_array())
+        .map_or(0, |rows| rows.iter()
+            .filter(|row| row["title"].is_string() && row["detail"].is_string())
+            .take(2)
+            .count())
 }
 
 fn notification_is_meeting_join(payload: &str) -> bool {
@@ -4461,6 +4482,10 @@ mod meeting_join_notification_tests {
         for (size, width, height) in expected {
             let scale = super::shortcut_overlay_scale(size);
             assert_eq!(super::meeting_join_notification_size(scale), (width, height));
+            assert_eq!(
+                super::meeting_notification_card_size(scale, 2),
+                (width, height + 10.0 * scale)
+            );
             let payload = super::meeting_join_notification_payload(
                 r#"{"id":"meeting","actions":[]}"#,
                 scale,
@@ -4602,10 +4627,7 @@ pub(crate) async fn deliver_notification_panel(
     #[cfg(target_os = "windows")]
     {
         native_actions::install_shortcut_action_callback(&app_handle);
-        // Use the shared web card for joins; the Win32 pill only supports a
-        // compact row and cannot render the provider/split-control layout.
-        if !meeting_join
-            && notification_belongs_to_overlay(notification_type.as_deref())
+        if notification_belongs_to_overlay(notification_type.as_deref())
             && native_shortcut_reminder::show_notification(&payload)
         {
             info!("meeting notification rendered from the shortcut overlay");
@@ -4654,7 +4676,7 @@ pub(crate) async fn deliver_notification_panel(
         1.0
     };
     let (window_width, window_height) = if meeting_card {
-        meeting_notification_card_size(overlay_scale)
+        meeting_notification_card_size(overlay_scale, meeting_overlap_count(&payload))
     } else {
         (340.0, 380.0)
     };

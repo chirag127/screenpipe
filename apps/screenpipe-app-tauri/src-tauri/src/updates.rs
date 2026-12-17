@@ -182,7 +182,7 @@ pub async fn install_specific_version(app: &tauri::AppHandle, version: &str) -> 
     if crate::personal_local_build() {
         return Err("App updates are disabled in this personal build; maintain it manually from reviewed source.".into());
     }
-    if crate::enterprise_persistence::installed() {
+    if crate::enterprise_persistence::update_managed() {
         return Err(
             "rollback is unavailable for persistence-managed enterprise installations".to_string(),
         );
@@ -325,7 +325,7 @@ fn update_route(app: &tauri::AppHandle) -> EnterpriseUpdateRoute {
     let mode = settings
         .as_ref()
         .and_then(|settings| enterprise_app_update_policy(settings)["mode"].as_str());
-    enterprise_update_route_for(mode, crate::enterprise_persistence::installed())
+    enterprise_update_route_for(mode, crate::enterprise_persistence::update_managed())
 }
 
 fn require_update_route(

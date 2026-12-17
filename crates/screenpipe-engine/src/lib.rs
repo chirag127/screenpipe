@@ -121,7 +121,7 @@ pub use recording_config::RecordingConfig;
 
 pub use calendar_speaker_id::start_speaker_identification;
 pub use cloud_search::{CloudSearchClient, CloudSearchMetadata, CloudStatus};
-pub use meeting_watcher::start_meeting_watcher;
+pub use meeting_watcher::{start_meeting_watcher, start_meeting_watcher_with_optional_db};
 pub use power::{start_power_manager, start_power_manager_with_pref, PowerManagerHandle};
 pub use resource_monitor::{ResourceMonitor, ResourceTelemetryReporter, RestartSignal};
 pub use screenpipe_core::Language;
@@ -134,7 +134,10 @@ pub use server::SCServer;
 pub use server::{api_list_monitors_handler as api_list_monitors, MonitorInfo};
 pub use sleep_monitor::start_sleep_monitor;
 pub use snapshot_compaction::start_snapshot_compaction;
-pub use ui_recorder::{start_ui_recording, UiRecorderConfig, UiRecorderHandle};
+pub use ui_recorder::{
+    raw_ui_event_json, run_ui_recorder_session_for_test, start_ui_recording,
+    start_ui_recording_with_optional_db, UiRecorderConfig, UiRecorderHandle,
+};
 pub use video::{video_quality_to_crf, video_quality_to_jpeg_q, video_quality_to_preset};
 pub mod search_only;
 

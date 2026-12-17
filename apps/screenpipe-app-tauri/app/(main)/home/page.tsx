@@ -71,7 +71,8 @@ import { mountPiEventRouter } from "@/lib/stores/pi-event-router";
 import { mountPipeRunRecorder } from "@/lib/events/pipe-run-recorder";
 import { mountPipeWatchWriter } from "@/lib/events/pipe-watch-writer";
 import { useRecordingStorage } from "@/lib/hooks/use-recording-storage";
-import { RecordingStatus, type RecordingDevice, type RecordingAttention } from "@/components/recording-status";
+import { RecordingStatus, type RecordingDevice } from "@/components/recording-status";
+import { getRecordingAttention } from "@/lib/recording-attention";
 import { StarredTimeline } from "@/components/starred-sessions/starred-timeline";
 import Timeline from "@/components/rewind/timeline";
 import {
@@ -348,6 +349,7 @@ function HomeContent() {
   const enterpriseAccount = getEnterpriseAccount(settings.user);
   const teamEntry = useTeamSummary({
     token: settings.user?.token,
+    clerkId: settings.user?.clerk_id,
     enabled: isSettingsLoaded && isManagedDeploymentResolved && !trialActivationLocked && !isSectionHidden("team") && !isSectionHidden("account"),
     enterprise: isManagedDeployment || Boolean(enterpriseAccount?.team_id),
     orgName: isManagedDeployment ? policy.orgName : enterpriseAccount?.org_name,
@@ -555,12 +557,16 @@ function HomeContent() {
   }, [activeSection]);
 
   // Sidebar collapse state (persisted in localStorage)
+  const [showRecordingControls, setShowRecordingControls] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [teamPromoDismissed, setTeamPromoDismissed] = useState(false);
 
   useEffect(() => {
     const stored = localStorage.getItem("sidebar-collapsed");
-    if (stored === "true") setSidebarCollapsed(true);
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("recordingControls") === "1") {
+      setShowRecordingControls(true);
+    } else if (stored === "true") setSidebarCollapsed(true);
     if (localStorage.getItem("team-promo-dismissed") === "true") setTeamPromoDismissed(true);
   }, []);
 
@@ -1212,14 +1218,7 @@ function HomeContent() {
 
   // Chat and Workflows share the same recorder state, events and controls.
   const recordingStorage = useRecordingStorage(isCapturePaused);
-  let recordingAttention: RecordingAttention | undefined;
-  if (isServerStarting) recordingAttention = "connecting";
-  else if (isServerDown) recordingAttention = "disconnected";
-  else if (!health || health.status === "error") recordingAttention = "connecting";
-  else if (health.status === "degraded") recordingAttention = "unavailable";
-  else if (health.vision_reason === "permission_denied") recordingAttention = "screen-permission";
-  else if (health.vision_reason === "capture_stalled") recordingAttention = "screen-stalled";
-  else if (health.capture_status?.status === "audio_stalled") recordingAttention = "audio-stalled";
+  const recordingAttention = getRecordingAttention({ health, isServerStarting, isServerDown });
   const allCaptureDisabled = !!(settings.disableAudio && settings.disableVision);
   const checkRecorder = async () => {
     await Promise.all([fetchHealth(), refreshRecordingDevices()]);
@@ -1237,6 +1236,7 @@ function HomeContent() {
   const openRecordingSettings = () => openSettings("recording");
   const openStorageSettings = () => openSettings("storage");
   const recordingStatusProps = {
+    onOpenRequestHandled: () => setShowRecordingControls(false),
     attention: recordingAttention,
     storageWarning: recordingStorage.warning,
     storageChecking: recordingStorage.checking,
@@ -1333,6 +1333,11 @@ function HomeContent() {
   useTauriEvent<{ url: string }>("navigate", (event) => {
     const url = new URL(event.payload.url, window.location.origin);
     const section = url.searchParams.get("section");
+    if (url.searchParams.get("recordingControls") === "1") {
+      setSidebarCollapsed(false);
+      setShowRecordingControls(true);
+      void refreshRecordingDevices();
+    }
     const reviewKey = url.searchParams.get("reviewRequest");
     if (reviewKey && reviewKey === sessionStorage.getItem("screenpipe:last-workflow-review-request")) return;
     // Shared destinations never change the saved workspace preference.
@@ -1615,7 +1620,7 @@ function HomeContent() {
             )}
 
             {!sidebarCollapsed && (
-              <RecordingStatus {...recordingStatusProps} isTranslucent={isTranslucent} />
+              <RecordingStatus {...recordingStatusProps} openRequested={showRecordingControls && !workflowsActive} isTranslucent={isTranslucent} />
             )}
           </div>
 
@@ -1801,7 +1806,7 @@ function HomeContent() {
 
           </div>
 
-          {workflowsAvailable && (workflowsActive || workflowsVisited) && <div className={cn("flex-1 min-w-0 h-full", !workflowsActive && "hidden")}><IntegratedWorkflows active={workflowsActive} fullscreen={isFullscreen} onModeChange={changeMode} recordingStatus={<RecordingStatus {...recordingStatusProps} />}
+          {workflowsAvailable && (workflowsActive || workflowsVisited) && <div className={cn("flex-1 min-w-0 h-full", !workflowsActive && "hidden")}><IntegratedWorkflows active={workflowsActive} fullscreen={isFullscreen} onModeChange={changeMode} recordingStatus={<RecordingStatus {...recordingStatusProps} openRequested={showRecordingControls && workflowsActive} />}
             navigationFooter={({ openKeyboardShortcuts }) => <>
               {!isManagedDeployment && <BusinessTeamRecordingCard isTranslucent={isTranslucent} teamEntry={teamEntry} user={settings.user} />}
               <SidebarFooter isTranslucent={isTranslucent} teamToken={settings.user?.token} teamEntry={teamEntry} onTeam={openTeam} onSettings={() => openSettings()}

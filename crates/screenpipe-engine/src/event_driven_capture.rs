@@ -1690,21 +1690,18 @@ pub(crate) async fn event_driven_capture_loop(
             }
         }
 
-        // After unlock or wake, invalidate persistent SCStream handles so
-        // the next capture picks up fresh frames instead of stale ones.
+        // Retire stale streams after unlock, wake or display reconfiguration.
+        // A sibling monitor may already be using a fresh screenshot slot.
         // Use spawn_blocking to avoid blocking the tokio thread — the
         // underlying sck_rs::stop_all_streams() is a synchronous C call
         // that can block on system I/O and previously caused deadlocks.
         #[cfg(target_os = "macos")]
         if screenpipe_screen::stream_invalidation::take() {
-            info!(
-                "invalidating persistent streams after unlock/wake for monitor {}",
-                monitor_id
-            );
+            info!("processing stream invalidation on monitor {}", monitor_id);
             let invalidate_result = tokio::time::timeout(
                 Duration::from_secs(5),
                 tokio::task::spawn_blocking(|| {
-                    screenpipe_screen::stream_invalidation::invalidate_streams();
+                    screenpipe_screen::stream_invalidation::invalidate_stale_streams();
                 }),
             )
             .await;
@@ -3696,6 +3693,10 @@ async fn do_capture(
     // Apply adaptive budget overrides: expensive apps (Electron/Discord) get
     // reduced max_nodes and timeout to avoid blocking their UI thread.
     let mut config = params.tree_walker_config.clone();
+    if screenpipe_core::raw_capture_ledger::is_enabled() {
+        config.capture_app_identity = true;
+        config.capture_semantic_structure = true;
+    }
 
     // Get focused metadata for budget decisions. AppSwitch triggers carry
     // the name directly; for all other triggers (visual change, idle, manual)

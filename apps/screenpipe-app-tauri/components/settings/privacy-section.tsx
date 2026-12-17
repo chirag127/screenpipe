@@ -1516,10 +1516,9 @@ export function PrivacySection() {
                   </label>
                 </div>
                 <p className="text-[11px] text-muted-foreground">
-                  Local stays on-device — strongest privacy, slower on weak
-                  hardware. Cloud uses screenpipe&apos;s attested
-                  confidential-compute enclave — fast everywhere; your device
-                  verifies the open-source build before sending anything.
+                  Local keeps content on this device. Cloud sends enabled content
+                  over an encrypted connection after verifying the AWS Nitro
+                  enclave signer and TLS key.
                 </p>
 
                 {/* Axis 1 — WHAT to hide (PII categories). The primary knob:
@@ -1702,6 +1701,15 @@ export function PrivacySection() {
           Content filters
         </h2>
 
+        {isManagedDeployment && (["ignoredWindows", "ignoredUrls"] as const).some((key) => {
+          const rules = settings.enterpriseManagedSettings?.[key];
+          return Array.isArray(rules) && rules.length > 0;
+        }) && (
+          <p className="px-1 text-xs text-muted-foreground">
+            Your organization also blocks apps or websites. You can add your own
+            exclusions here. Removing them keeps the organization’s rules in place.
+          </p>
+        )}
         <ContentFiltersCard
           rules={windowRules}
           ignoredUrls={settings.ignoredUrls || []}

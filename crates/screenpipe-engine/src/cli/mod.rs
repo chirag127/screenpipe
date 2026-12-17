@@ -568,12 +568,8 @@ pub struct RecordArgs {
     #[arg(long, default_value_t = false)]
     pub async_image_pii_redaction: bool,
 
-    /// Backend for the AI PII workers — `local` (on-device ONNX,
-    /// privacy by construction, slower on weak hardware) or
-    /// `tinfoil` (screenpipe-hosted confidential-compute enclave on
-    /// H200, fast everywhere, requires network). Single flag for
-    /// both text + image — flipping it swaps the inner adapter for
-    /// both worker types.
+    /// AI PII workers use local ONNX or the attested AWS Nitro enclave
+    /// (nitro, cloud, enclave, or the legacy tinfoil setting).
     #[arg(long, default_value = "local")]
     pub pii_backend: String,
 
@@ -616,7 +612,7 @@ pub struct RecordArgs {
     /// Irreversible (one-way keyed hash, random per-install key, no
     /// reverse map). Applies to the text worker when
     /// `--async-pii-redaction` is on, for newly-redacted rows only;
-    /// ignored for the Tinfoil backend. Off by default. See issue #4206.
+    /// ignored for the cloud backend. Off by default. See issue #4206.
     #[arg(long, default_value_t = false)]
     pub pii_redaction_pseudonyms: bool,
 
@@ -1198,6 +1194,11 @@ impl RecordArgs {
             .unwrap_or(defaults.capture_on_clipboard);
         crate::ui_recorder::UiRecorderConfig {
             enabled: true,
+            pii_removal_scope: if self.use_pii_removal {
+                self.pii_removal_scope
+            } else {
+                PiiRemovalScope::Disabled
+            },
             enable_tree_walker: true,
             record_input_events: true,
             excluded_windows: self.ignored_windows.clone(),
