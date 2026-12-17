@@ -284,7 +284,8 @@ async fn cancelled_grouped_query_releases_worker_and_capture_can_continue() {
         "slow-query fixture did not stay active"
     );
     task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
+    // SearchMatchGroup has no Debug impl, so match instead of unwrap_err().
+    assert!(matches!(task.await, Err(e) if e.is_cancelled()));
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut connection = db.pool.acquire().await.unwrap();
         sqlx::query("DROP VIEW temp.frames").execute(&mut *connection).await.unwrap();
