@@ -1,0 +1,73 @@
+# screenpipe — AI that knows everything you've seen, said, or heard
+# https://screenpipe.com
+
+"""Offline SQLite tests of the candidate SQL extracted from elements.rs.
+
+These execute real FTS5 queries, not the Rust API, SQLx cancellation or hybrid
+storage. The companion Rust integration tests cover those native boundaries.
+Run with Python -I so local modules cannot shadow standard-library imports.
+"""
+import pathlib
+import re
+import sqlite3
+import unittest
+
+
+SOURCE = pathlib.Path(__file__).resolve().parents[1] / "src/db/elements.rs"
+
+
+def candidate_sql(order, scoped=True, text=True):
+    source = SOURCE.read_text(encoding="utf-8").split("pub async fn search_grouped_matches(", 1)[1]
+    sql = re.search(r'let sql = format!\(\s*r#"(.*?)"#', source, re.S).group(1)
+    conditions = ["f.timestamp >= ?", "f.timestamp <= ?", "f.app_name IN (?)"] if scoped else []
+    if text:
+        condition = re.search(r'conditions.push\(\s*"([^"]*(?:frames_fts|MATCH)[^"]*)"', source).group(1)
+        conditions.append(condition)
+    where = " AND ".join(conditions) or "1=1"
+    join = "JOIN frames_fts ON frames_fts.rowid = f.id" if text and "let fts_join" in source else ""
+    if "{where_clause}" in sql:
+        return sql.format(where_clause=where, order_dir=order, fts_join=join)
+    return sql.format(where, order)
+
+
+class GroupedCandidateSqlTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.db.executescript("""
+            CREATE TABLE frames(id INTEGER PRIMARY KEY, timestamp TEXT, device_name TEXT,
+                browser_url TEXT DEFAULT '', app_name TEXT, window_name TEXT DEFAULT '', full_text TEXT);
+            CREATE VIRTUAL TABLE frames_fts USING fts5(full_text,app_name,window_name,browser_url,
+                content='frames',content_rowid='id');
+            CREATE TRIGGER frames_ai AFTER INSERT ON frames BEGIN
+                INSERT INTO frames_fts(rowid,full_text,app_name,window_name,browser_url)
+                VALUES(new.id,new.full_text,new.app_name,new.window_name,new.browser_url);
+            END;
+        """)
+        self.addCleanup(self.db.close)
+
+    def test_scoped_match_survives_global_rank_cutoff(self):
+        self.db.executemany("INSERT INTO frames(id,timestamp,device_name,app_name,full_text) VALUES(?,?,?,?,?)", [
+            (i, "2026-12-01" if i % 2 == 0 else "2026-12-05", "monitor", "Scoped" if i % 2 == 0 else "Other", "needle needle needle")
+            for i in range(1, 5101)
+        ] + [(5101, "2026-12-05", "monitor", "Scoped", "needle with many unrelated extra words for a lower rank")])
+        global_ids = [r[0] for r in self.db.execute("SELECT rowid FROM frames_fts WHERE frames_fts MATCH 'needle' ORDER BY rank LIMIT 5000")]
+        self.assertEqual(len(global_ids), 5000)
+        self.assertNotIn(5101, global_ids)
+        for order in ["ASC", "DESC"]:
+            rows = self.db.execute(candidate_sql(order), ("2026-12-05", "2026-12-06", "Scoped", '"needle"', 5000)).fetchall()
+            self.assertEqual([r[0] for r in rows], [5101])
+
+    def test_timestamp_ties_are_ordered_by_id_and_selection_is_bounded(self):
+        self.db.executemany("INSERT INTO frames(id,timestamp,device_name,app_name,full_text) VALUES(?,?,?,?,?)", [
+            (i, "2026-12-05", str(i), "Scoped", "needle") for i in range(1, 5102)
+        ])
+        for text in [False, True]:
+            for order, first, last in [("ASC", 1, 5000), ("DESC", 5101, 102)]:
+                params = ('"needle"', 5000) if text else (5000,)
+                rows = self.db.execute(candidate_sql(order, scoped=False, text=text), params).fetchall()
+                self.assertEqual(len(rows), 5000)
+                self.assertEqual((rows[0][0], rows[-1][0]), (first, last))
+
+
+if __name__ == "__main__":
+    unittest.main()

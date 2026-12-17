@@ -7,6 +7,7 @@ import { useEffect, useState, useRef, useCallback, useMemo, useLayoutEffect } fr
 import { Search, X, Loader2, Clock, MessageSquare, User, ArrowLeft, Mic, Volume2, Hash, Tag, Monitor, Keyboard, ClipboardCopy, AppWindow, Sparkles } from "lucide-react";
 import {
   useKeywordSearchStore,
+  fetchInputSearch,
   SearchMatch,
   UiEventResult,
   queryHighlightTokens,
@@ -1048,7 +1049,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
       return;
     }
     const q = debouncedQuery.trim();
-    const wantsChats = contentFilter === "chats" || q.length >= MIN_QUERY_CHARS;
+    const wantsChats = contentFilter === "chats" || (contentFilter === "all" && q.length >= MIN_QUERY_CHARS);
     if (!wantsChats) {
       setChatsPassPending(false);
       return;
@@ -1300,54 +1301,79 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
     }
   }, [debouncedQuery, prepareForReplacementSearch, query]);
 
-  // Perform search when query changes
+  const keywordGenerationRef = useRef(0);
+  const pageInFlightRef = useRef<symbol | null>(null);
+  const automaticPageAttemptRef = useRef(false);
+
+  // Facets and app drilldown describe the previous query; scope remains the user's choice.
   useEffect(() => {
-    const q = debouncedQuery.trim();
-    if (query.trim() !== q) return;
-    if (!q || q.startsWith("#") || q.startsWith("@")) {
-      resetSearch();
-      setSpeakerResults([]);
-      setTagResults([]);
-      setAppFilter(null);
-      setDomainFilter(null);
-      setTimeFilter(null);
-      return;
-    }
-
-    // Require at least 3 chars to avoid wasteful FTS queries while typing
-    if (q.length < 3) return;
-
+    setSelectedApp(null);
     setAppFilter(null);
     setDomainFilter(null);
     setTimeFilter(null);
-    // The scope is the user's explicit choice and survives editing the query.
-    // This used to snap back to "all" on every keystroke past 3 characters,
-    // with "chats" specially exempted — so Screen and Keys silently dropped the
-    // scope mid-typing while Chats kept it. App/domain/time facets above are
-    // different: those are narrowed from the previous result set, so a new
-    // query genuinely invalidates them.
     setTagResults([]);
+  }, [query]);
+
+  // One owner for query/scope/date dispatch. Domain is a client-only facet;
+  // app and date are supported by keyword search and retained when paging.
+  useEffect(() => {
+    if (!isOpen) return;
+    const owner = ++keywordGenerationRef.current;
+    const controller = new AbortController();
+    resetSearch();
+    pageInFlightRef.current = null;
+    automaticPageAttemptRef.current = false;
+    setIsLoadingMore(false);
     setOcrOffset(0);
     setHasMoreOcr(true);
-    const searchId = getSearchAnalyticsId(
-      buildSearchAnalyticsKey(
-        searchEpoch,
-        q,
-        contentFilterRef.current === "chats" ? "chats" : "all",
-        null,
-        null,
-        null,
-      ),
-    );
-    searchKeywords(debouncedQuery, {
-      limit: OCR_PAGE_SIZE,
-      offset: 0,
-      analytics_surface: analyticsSurface,
-      analytics_search_id: searchId,
-      analytics_session_id: searchSessionIdRef.current,
-    });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [analyticsSurface, debouncedQuery, getSearchAnalyticsId, query, searchKeywords, resetSearch, searchEpoch]);
+    const q = debouncedQuery.trim();
+    const options = {
+      ...(timeFilter ? {
+        start_time: new Date(timeFilter + "T00:00:00"),
+        end_time: new Date(timeFilter + "T23:59:59.999"),
+      } : {}),
+    };
+    if (isOpen && query.trim() === q && q.length >= MIN_QUERY_CHARS && !q.startsWith("#") && !q.startsWith("@") && !selectedSpeaker && !selectedApp) {
+      if (contentFilter === "all" || contentFilter === "screen") {
+        void searchKeywords(q, {
+          ...options,
+          limit: OCR_PAGE_SIZE,
+          offset: 0,
+          include_ui_events: contentFilter === "all",
+          app_names: appFilter && !appFilter.includes(",") ? [appFilter] : undefined,
+          analytics_surface: analyticsSurface,
+          analytics_search_id: getSearchAnalyticsId(buildSearchAnalyticsKey(searchEpoch, q, contentFilter, appFilter, null, timeFilter)),
+          analytics_session_id: searchSessionIdRef.current,
+        }, controller.signal);
+      } else if (contentFilter === "input") {
+        useKeywordSearchStore.setState({ isSearchingUiEvents: true });
+        void fetchInputSearch(q, options, controller.signal)
+          .then(items => {
+            if (!controller.signal.aborted && keywordGenerationRef.current === owner) {
+              useKeywordSearchStore.setState({ uiEventResults: items });
+            }
+          })
+          .catch(error => {
+            if (!controller.signal.aborted && keywordGenerationRef.current === owner) {
+              useKeywordSearchStore.setState({ error: error instanceof Error ? error.message : "Input search failed" });
+            }
+          })
+          .finally(() => {
+            if (!controller.signal.aborted && keywordGenerationRef.current === owner) {
+              useKeywordSearchStore.setState({ isSearchingUiEvents: false });
+            }
+          });
+      }
+    }
+    return () => {
+      ++keywordGenerationRef.current;
+      controller.abort();
+      // The timeline consumes applied results after this modal closes. Abort
+      // outstanding pages without discarding that navigation context.
+      useKeywordSearchStore.getState().currentAbortController?.abort();
+      useKeywordSearchStore.setState({ isSearchingUiEvents: false });
+    };
+  }, [analyticsSurface, appFilter, contentFilter, debouncedQuery, getSearchAnalyticsId, isOpen, query, resetSearch, searchEpoch, searchKeywords, selectedApp, selectedSpeaker, timeFilter]);
 
   // Search tags when query starts with #
   useEffect(() => {
@@ -1495,6 +1521,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
   useEffect(() => {
     if (!selectedApp) {
       setAppFrames([]);
+      setIsLoadingAppFrames(false);
       setAppFrameOffset(0);
       setHasMoreAppFrames(true);
       return;
@@ -1560,8 +1587,9 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
   // Search speakers. @ queries are immediate; normal text queries wait for the
   // first keyword pass so names do not slow down the first result.
   useEffect(() => {
-    if (selectedSpeaker) {
+    if (!isOpen || selectedSpeaker || (contentFilter !== "all" && !debouncedQuery.startsWith("@"))) {
       setSpeakerResults([]);
+      setIsSearchingSpeakers(false);
       return;
     }
 
@@ -1569,7 +1597,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
     const searchTerm = isAtQuery ? debouncedQuery.slice(1).trim() : debouncedQuery.trim();
 
     // For normal queries, require >= 2 chars; for @, show all speakers immediately
-    if (!isAtQuery && (searchTerm.length < 2 || debouncedQuery.startsWith("#") || (isSearching && searchResults.length === 0))) {
+    if (query.trim() !== debouncedQuery.trim() || (!isAtQuery && (searchTerm.length < MIN_QUERY_CHARS || debouncedQuery.startsWith("#") || isSearching || (searchQuery !== searchTerm && !searchError)))) {
       setSpeakerResults([]);
       return;
     }
@@ -1601,7 +1629,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
     })();
 
     return () => { cancelled = true; controller.abort(); };
-  }, [debouncedQuery, selectedSpeaker, isSearching, searchResults.length]);
+  }, [contentFilter, debouncedQuery, isOpen, query, selectedSpeaker, isSearching, searchQuery, searchError]);
 
   // Load transcriptions when a speaker is selected
   useEffect(() => {
@@ -1831,31 +1859,35 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
     requestAnimationFrame(() => focusInput());
   }, [focusInput]);
 
-  // Load more OCR results
+  // Commit the cursor only after the page is applied to this query/filter owner.
   const loadMoreOcr = useCallback(() => {
-    if (isLoadingMore || !hasMoreOcr || !debouncedQuery.trim()) return;
+    if (pageInFlightRef.current || isSearching || !hasMoreOcr || query.trim() !== debouncedQuery.trim() || !debouncedQuery.trim() || (contentFilter !== "all" && contentFilter !== "screen")) return;
+    const owner = keywordGenerationRef.current;
+    const page = Symbol();
+    pageInFlightRef.current = page;
     setIsLoadingMore(true);
     const newOffset = ocrOffset + OCR_PAGE_SIZE;
-    setOcrOffset(newOffset);
-    const opts: {
-      limit: number;
-      offset: number;
-      start_time?: Date;
-      end_time?: Date;
-      analytics_surface: SearchAnalyticsSurface;
-    } = {
+    void searchKeywords(debouncedQuery.trim(), {
       limit: OCR_PAGE_SIZE,
       offset: newOffset,
+      include_ui_events: contentFilter === "all",
+      app_names: appFilter && !appFilter.includes(",") ? [appFilter] : undefined,
+      ...(timeFilter ? {
+        start_time: new Date(timeFilter + "T00:00:00"),
+        end_time: new Date(timeFilter + "T23:59:59.999"),
+      } : {}),
       analytics_surface: analyticsSurface,
-    };
-    // Paginate within the selected day — this is what makes the date chip reach
-    // frames the first page never returned, rather than just hiding rows.
-    if (timeFilter) {
-      opts.start_time = new Date(timeFilter + "T00:00:00");
-      opts.end_time = new Date(timeFilter + "T23:59:59.999");
-    }
-    searchKeywords(debouncedQuery, opts).finally(() => setIsLoadingMore(false));
-  }, [analyticsSurface, isLoadingMore, hasMoreOcr, debouncedQuery, ocrOffset, searchKeywords, timeFilter]);
+    }).then(outcome => {
+      if (keywordGenerationRef.current === owner && outcome.status === "applied") {
+        setOcrOffset(outcome.offset);
+      }
+    }).finally(() => {
+      if (keywordGenerationRef.current === owner && pageInFlightRef.current === page) {
+        pageInFlightRef.current = null;
+        setIsLoadingMore(false);
+      }
+    });
+  }, [analyticsSurface, appFilter, contentFilter, debouncedQuery, hasMoreOcr, isSearching, ocrOffset, query, searchKeywords, timeFilter]);
 
   // Selecting (or clearing) a day is a backend change, not a client-side filter:
   // the page has to be refetched with the new bounds so pagination walks that
@@ -1864,40 +1896,16 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
   const applyTimeFilter = useCallback((nextFilter: string | null) => {
     setTimeFilter(nextFilter);
     setNavIndex(0);
-    setOcrOffset(0);
-    setHasMoreOcr(true);
-    searchKeywords(debouncedQuery, {
-      limit: OCR_PAGE_SIZE,
-      offset: 0,
-      ...(nextFilter
-        ? {
-          start_time: new Date(nextFilter + "T00:00:00"),
-          end_time: new Date(nextFilter + "T23:59:59.999"),
-        }
-        : {}),
-      analytics_surface: analyticsSurface,
-      analytics_search_id: getSearchAnalyticsId(
-        buildSearchAnalyticsKey(
-          searchEpoch,
-          debouncedQuery.trim(),
-          contentFilter,
-          appFilter,
-          domainFilter,
-          nextFilter,
-        ),
-      ),
-      analytics_session_id: searchSessionIdRef.current,
-    });
-  }, [analyticsSurface, appFilter, contentFilter, debouncedQuery, domainFilter, getSearchAnalyticsId, searchEpoch, searchKeywords]);
+  }, []);
 
   // Visibility verification can discard an entire candidate page when its
   // matches exist only in hidden accessibility data. Pagination therefore
   // follows the raw backend page size, never the filtered result count.
   useEffect(() => {
-    if (!isSearching && lastCandidatePageSize < OCR_PAGE_SIZE) {
-      setHasMoreOcr(false);
+    if (!isSearching && searchQuery === debouncedQuery.trim() && !searchError) {
+      setHasMoreOcr(lastCandidatePageSize >= OCR_PAGE_SIZE);
     }
-  }, [isSearching, lastCandidatePageSize]);
+  }, [debouncedQuery, isSearching, lastCandidatePageSize, searchError, searchQuery]);
 
   // A filtered first page may be too short to scroll. Scan at most one extra
   // page automatically; further OCR work requires scroll or an explicit click.
@@ -1905,11 +1913,15 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
     if (
       !isSearching &&
       !isLoadingMore &&
+      !automaticPageAttemptRef.current &&
+      !searchError &&
+      (contentFilter === "all" || contentFilter === "screen") &&
       hasMoreOcr &&
       lastCandidatePageSize === OCR_PAGE_SIZE &&
       ocrOffset < OCR_PAGE_SIZE * (MAX_AUTOMATIC_OCR_PAGES - 1) &&
       searchResults.length < OCR_PAGE_SIZE
     ) {
+      automaticPageAttemptRef.current = true;
       loadMoreOcr();
     }
   }, [
@@ -2424,7 +2436,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
   // it hanging; `chatsFreshForQuery` still decides which rows are safe to show.
   const chatsFreshForQuery = chatsQuery === trimmedQuery;
   const chatsPending = contentFilter !== "screen" && chatsPassPending;
-  const anyLoading = isSearching || isSearchingSpeakers || isSearchingTags || isSearchingUiEvents || isLoadingChats || chatsPending || isLoadingAppFrames;
+  const anyLoading = isSearching || isSearchingSpeakers || isSearchingTags || isSearchingUiEvents || ((contentFilter === "all" || contentFilter === "chats") && isLoadingChats) || chatsPending || isLoadingAppFrames;
   const pendingScreenCardsRendered =
     contentFilter !== "input" && filteredResults.length > 0;
   const nothingRendered =
@@ -2687,14 +2699,14 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
 
   const renderScreenFacets = (hasUrls: boolean) => {
     const withActiveFacet = (values: [string, number][], active: string | null): [string, number][] =>
-      momentSearch && active && !values.some(([value]) => value === active) ? [...values, [active, 0]] : values;
-    const dateRanges: ResultTimeRange[] = momentSearch && timeFilter && !timeRanges.some(range => range.dateKey === timeFilter)
+      active && !values.some(([value]) => value === active) ? [...values, [active, 0]] : values;
+    const dateRanges: ResultTimeRange[] = timeFilter && !timeRanges.some(range => range.dateKey === timeFilter)
       ? [...timeRanges, { dateKey: timeFilter, count: 0, label: timeFilter, timestamp: timeFilter }]
       : timeRanges;
     return (
       <div className="flex items-center gap-2 mt-1 mb-3 overflow-x-auto scrollbar-hide pb-1 empty:hidden">
         {/* App filter chips */}
-        {(appCounts.length > 1 || (momentSearch && appFilter)) && (
+        {(appCounts.length > 1 || appFilter) && (
           <div className="flex gap-2 shrink-0">
             {withActiveFacet(appCounts, appFilter).map(([app, count]) => (
               <button
@@ -2749,7 +2761,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
             the backend with start_time/end_time so pagination reaches
             older frames for that day. The day headings in this scope only
             group what is already loaded, so they don't replace this. */}
-        {(timeRanges.length > 1 || (momentSearch && timeFilter)) && (
+        {(timeRanges.length > 1 || timeFilter) && (
           <div className="flex gap-2 shrink-0">
             {dateRanges.map((range) => (
               <button
@@ -3489,7 +3501,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           )}
 
           {/* Screen results grid */}
-          {resultSource.length > 0 && contentFilter !== "input" && contentFilter !== "chats" && (
+          {(resultSource.length > 0 || appFilter || domainFilter || timeFilter) && contentFilter !== "input" && contentFilter !== "chats" && (
             <>
               {/* Always labelled in the blended view. The facets below refine
                   only this section, so the heading is what scopes them — it
@@ -3498,6 +3510,21 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
               {contentFilter === "all" && <SectionLabel>Screen</SectionLabel>}
 
               {renderScreenFacets(filteredResults.some(result => Boolean(result.url)))}
+
+              {appFilter?.includes(",") && (
+                <p className="mb-3 text-xs text-muted-foreground">
+                  {ui("App filter applies to loaded frames only. Load more to search additional frames.")}
+                </p>
+              )}
+
+              {!facetsHidEverything && (appFilter || domainFilter || timeFilter) && (
+                <button type="button" className="text-xs text-muted-foreground hover:text-foreground mb-3" onClick={() => {
+                  setAppFilter(null);
+                  setDomainFilter(null);
+                  applyTimeFilter(null);
+                  setNavIndex(0);
+                }}>{ui("Clear filters")}</button>
+              )}
 
               {/* Sits under the chips, because the chips are the cause: the
                   query has results, an applied facet is hiding them. */}
