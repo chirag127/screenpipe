@@ -1180,7 +1180,10 @@ impl SCServer {
 
         // Build the main router with all routes
         let router = Router::new()
-            .route("/resources/health", get(crate::routes::resource_health::status))
+            .route(
+                "/resources/health",
+                get(crate::routes::resource_health::status),
+            )
             .route(
                 "/memories/external-sync/snooze",
                 get(crate::routes::resource_health::snooze_status)

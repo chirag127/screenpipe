@@ -57,18 +57,27 @@ impl ResourceHealthCache {
     }
 
     fn record(&self, at: Instant, cpu: f32, rss: f64, available: f64) {
-        let valid = cpu.is_finite() && cpu >= 0.0 && rss.is_finite() && rss >= 0.0
-            && available.is_finite() && available >= 0.0;
+        let valid = cpu.is_finite()
+            && cpu >= 0.0
+            && rss.is_finite()
+            && rss >= 0.0
+            && available.is_finite()
+            && available >= 0.0;
         if let Ok(mut latest) = self.latest.write() {
-            *latest = Some((at, if valid {
-                ResourceHealth {
-                    state: ResourceHealthState::Current,
-                    sample_age_seconds: Some(0),
-                    process_tree_cpu_percent: Some(cpu),
-                    process_tree_rss_gib: Some(rss),
-                    available_ram_gib: Some(available),
-                }
-            } else { ResourceHealth::unavailable() }));
+            *latest = Some((
+                at,
+                if valid {
+                    ResourceHealth {
+                        state: ResourceHealthState::Current,
+                        sample_age_seconds: Some(0),
+                        process_tree_cpu_percent: Some(cpu),
+                        process_tree_rss_gib: Some(rss),
+                        available_ram_gib: Some(available),
+                    }
+                } else {
+                    ResourceHealth::unavailable()
+                },
+            ));
         }
     }
 
@@ -77,7 +86,9 @@ impl ResourceHealthCache {
     }
 
     fn snapshot_at(&self, now: Instant) -> ResourceHealth {
-        let Ok(latest) = self.latest.read() else { return ResourceHealth::unavailable(); };
+        let Ok(latest) = self.latest.read() else {
+            return ResourceHealth::unavailable();
+        };
         let Some((sampled_at, value)) = latest.as_ref() else {
             return ResourceHealth::empty(ResourceHealthState::Collecting);
         };

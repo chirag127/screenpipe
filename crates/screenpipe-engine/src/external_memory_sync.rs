@@ -86,12 +86,16 @@ impl SnoozeRecord {
         let valid = self.created_at <= now
             && self.expires_at > now
             && self.expires_at.saturating_sub(self.created_at) <= MAX_SNOOZE_SECONDS;
-        SnoozeStatus { snoozed_until: valid.then_some(self.expires_at) }
+        SnoozeStatus {
+            snoozed_until: valid.then_some(self.expires_at),
+        }
     }
 }
 
 pub async fn snooze_status(dir: &std::path::Path) -> Result<SnoozeStatus> {
-    read_snooze(dir).await.map(|record| record.status(now_unix()))
+    read_snooze(dir)
+        .await
+        .map(|record| record.status(now_unix()))
 }
 
 async fn read_snooze(dir: &std::path::Path) -> Result<SnoozeRecord> {
@@ -106,7 +110,10 @@ pub async fn set_snooze(dir: &std::path::Path, seconds: u64) -> Result<SnoozeSta
     anyhow::ensure!(seconds <= MAX_SNOOZE_SECONDS, "snooze exceeds one day");
     let _write = SNOOZE_WRITES.lock().await;
     let now = now_unix();
-    let record = SnoozeRecord { created_at: now, expires_at: now.saturating_add(seconds) };
+    let record = SnoozeRecord {
+        created_at: now,
+        expires_at: now.saturating_add(seconds),
+    };
     let body = serde_json::to_string(&record)?;
     let path = dir.join(SNOOZE_FILE);
     // Keep fsync off the async runtime; acknowledge only after the atomic write.
@@ -115,7 +122,8 @@ pub async fn set_snooze(dir: &std::path::Path, seconds: u64) -> Result<SnoozeSta
     tokio::task::spawn_blocking(move || {
         let _write = _write;
         write_atomic_full(&path, &body)
-    }).await??;
+    })
+    .await??;
     Ok(record.status(now))
 }
 
@@ -581,31 +589,56 @@ mod tests {
 
     #[test]
     fn snooze_expiry_is_bounded_and_clock_rollback_resumes() {
-        let record = SnoozeRecord { created_at: 100, expires_at: 200 };
+        let record = SnoozeRecord {
+            created_at: 100,
+            expires_at: 200,
+        };
         assert_eq!(record.status(100).snoozed_until, Some(200));
         assert_eq!(record.status(199).snoozed_until, Some(200));
         assert_eq!(record.status(200).snoozed_until, None);
         assert_eq!(record.status(99).snoozed_until, None);
-        assert_eq!(SnoozeRecord { created_at: 100, expires_at: 101 + MAX_SNOOZE_SECONDS }.status(100).snoozed_until, None);
+        assert_eq!(
+            SnoozeRecord {
+                created_at: 100,
+                expires_at: 101 + MAX_SNOOZE_SECONDS
+            }
+            .status(100)
+            .snoozed_until,
+            None
+        );
     }
 
     #[tokio::test]
     #[serial_test::serial(background_work)]
     async fn snooze_persists_resumes_and_preserves_global_suspend() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(snooze_status(dir.path()).await.unwrap().snoozed_until.is_none());
+        assert!(snooze_status(dir.path())
+            .await
+            .unwrap()
+            .snoozed_until
+            .is_none());
         let saved = set_snooze(dir.path(), 3600).await.unwrap();
         assert!(saved.snoozed_until.is_some());
         // Reading from disk again models restarting the scheduler.
-        assert_eq!(snooze_status(dir.path()).await.unwrap().snoozed_until, saved.snoozed_until);
+        assert_eq!(
+            snooze_status(dir.path()).await.unwrap().snoozed_until,
+            saved.snoozed_until
+        );
         assert!(!automatic_sync_allowed(dir.path()).await);
-        assert!(set_snooze(dir.path(), MAX_SNOOZE_SECONDS + 1).await.is_err());
-        assert_eq!(snooze_status(dir.path()).await.unwrap().snoozed_until, saved.snoozed_until);
+        assert!(set_snooze(dir.path(), MAX_SNOOZE_SECONDS + 1)
+            .await
+            .is_err());
+        assert_eq!(
+            snooze_status(dir.path()).await.unwrap().snoozed_until,
+            saved.snoozed_until
+        );
         set_snooze(dir.path(), 0).await.unwrap();
         assert!(automatic_sync_allowed(dir.path()).await);
         struct Reset;
         impl Drop for Reset {
-            fn drop(&mut self) { screenpipe_core::background_work::set_suspended(false); }
+            fn drop(&mut self) {
+                screenpipe_core::background_work::set_suspended(false);
+            }
         }
         let _reset = Reset;
         screenpipe_core::background_work::set_suspended(true);
@@ -619,17 +652,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("vault");
         std::fs::create_dir(&vault).unwrap();
-        std::fs::write(dir.path().join("connections.json"), json!({
-            "claude-code": {"enabled": false, "credentials": {}},
-            "obsidian-memories": {"enabled": true, "credentials": {"vault_path": vault}}
-        }).to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("connections.json"),
+            json!({
+                "claude-code": {"enabled": false, "credentials": {}},
+                "obsidian-memories": {"enabled": true, "credentials": {"vault_path": vault}}
+            })
+            .to_string(),
+        )
+        .unwrap();
         set_snooze(dir.path(), 3600).await.unwrap();
-        let db = DatabaseManager::new("sqlite::memory:", Default::default()).await.unwrap();
+        let db = DatabaseManager::new("sqlite::memory:", Default::default())
+            .await
+            .unwrap();
         let results = run_once(&db, None, dir.path()).await;
         assert_eq!(results.len(), 3);
-        assert!(matches!(results.iter().find(|r| r.destination_id == Destination::OBSIDIAN.id).unwrap().outcome, Ok(SyncOutcome::Wrote { .. })));
+        assert!(matches!(
+            results
+                .iter()
+                .find(|r| r.destination_id == Destination::OBSIDIAN.id)
+                .unwrap()
+                .outcome,
+            Ok(SyncOutcome::Wrote { .. })
+        ));
         assert!(vault.join("screenpipe/screenpipe-memories.md").exists());
-        assert!(matches!(results.iter().find(|r| r.destination_id == Destination::CLAUDE_CODE.id).unwrap().outcome, Ok(SyncOutcome::Skipped { .. })));
+        assert!(matches!(
+            results
+                .iter()
+                .find(|r| r.destination_id == Destination::CLAUDE_CODE.id)
+                .unwrap()
+                .outcome,
+            Ok(SyncOutcome::Skipped { .. })
+        ));
         assert!(!automatic_sync_allowed(dir.path()).await);
         assert!(!dir.path().join("CLAUDE.md").exists());
     }
@@ -641,7 +695,11 @@ mod tests {
         std::fs::write(dir.path().join(SNOOZE_FILE), "not json").unwrap();
         assert!(snooze_status(dir.path()).await.is_err());
         assert!(automatic_sync_allowed(dir.path()).await);
-        assert!(set_snooze(dir.path(), 0).await.unwrap().snoozed_until.is_none());
+        assert!(set_snooze(dir.path(), 0)
+            .await
+            .unwrap()
+            .snoozed_until
+            .is_none());
     }
 
     #[test]

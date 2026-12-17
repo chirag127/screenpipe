@@ -589,6 +589,9 @@
         "src/piggyback_telemetry.rs",
         "src/recording_coverage.rs",
         "src/resource_monitor.rs",
+        "src/resource_health.rs",
+        "src/routes/resource_health.rs",
+        "tests/resource_control_auth_test.rs",
         "src/telemetry_context.rs",
         "src/telemetry_reporting.rs",
         "src/telemetry_tasks.rs"
@@ -843,6 +846,7 @@
         "src/db/elements.rs",
         "tests/db_config_test.rs",
         "tests/display_layout_test.rs",
+        "tests/grouped_search_scope_test.rs",
         "tests/heavy_read_test.rs",
         "tests/ocr_elements_bulk_test.rs",
         "tests/on_screen_filter_test.rs",

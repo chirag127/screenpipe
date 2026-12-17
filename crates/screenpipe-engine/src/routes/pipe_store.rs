@@ -622,16 +622,40 @@ mod tests {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let mut manager = screenpipe_core::pipes::PipeManager::new(
-            dir.path().join("pipes"), Default::default(), None, 3030,
+            dir.path().join("pipes"),
+            Default::default(),
+            None,
+            3030,
         );
-        manager.install_pipe_from_store("---\nschedule: manual\nenabled: true\n---\nOriginal", "test-task", 1).await.unwrap();
+        manager
+            .install_pipe_from_store(
+                "---\nschedule: manual\nenabled: true\n---\nOriginal",
+                "test-task",
+                1,
+            )
+            .await
+            .unwrap();
         manager.set_template_updates_enabled(false);
         let file = dir.path().join("pipes/test-task/pipe.md");
         let before = std::fs::read(&file).unwrap();
         let pm = std::sync::Arc::new(tokio::sync::Mutex::new(manager));
-        let response = pipe_store_update_with_base(pm.clone(), StoreInstallRequest { slug: "test-task".into() }, server.uri()).await;
+        let response = pipe_store_update_with_base(
+            pm.clone(),
+            StoreInstallRequest {
+                slug: "test-task".into(),
+            },
+            server.uri(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let Json(install) = pipe_store_install_with_base(pm.clone(), StoreInstallRequest { slug: "test-task".into() }, server.uri()).await;
+        let Json(install) = pipe_store_install_with_base(
+            pm.clone(),
+            StoreInstallRequest {
+                slug: "test-task".into(),
+            },
+            server.uri(),
+        )
+        .await;
         assert_ne!(install["success"], true);
         assert!(install["error"].as_str().unwrap().contains("disabled"));
         let Json(check) = pipe_store_check_updates(State(pm.clone())).await;
