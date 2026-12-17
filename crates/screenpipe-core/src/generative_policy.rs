@@ -19,6 +19,9 @@ fn personal_local_build_for(enterprise_package: bool, personal_flag: Option<&str
     !enterprise_package && personal_flag == Some("1")
 }
 
+/// Model aliases the local proxy accepts in personal builds; the first is the default.
+pub const PERSONAL_PROXY_MODELS: [&str; 3] = ["opus", "sonnet", "haiku"];
+
 /// Validate only: never select another preset, refresh credentials, or rewrite
 /// settings. Callers must derive `personal_local` from trusted build policy.
 pub fn validate_generative_preset(preset: &ResolvedPreset, personal_local: bool) -> Result<()> {
@@ -26,10 +29,10 @@ pub fn validate_generative_preset(preset: &ResolvedPreset, personal_local: bool)
         return Ok(());
     }
     if preset.provider.as_deref() != Some("custom")
-        || preset.model != "gpt-6-astra"
+        || !PERSONAL_PROXY_MODELS.contains(&preset.model.as_str())
         || preset.url.as_deref() != Some("http://127.0.0.1:8787/v1")
     {
-        bail!("personal AI requires a custom gpt-6-astra preset at http://127.0.0.1:8787/v1; repair the selected preset in AI settings");
+        bail!("personal AI requires a custom preset at http://127.0.0.1:8787/v1 using model opus, sonnet or haiku; repair the selected preset in AI settings");
     }
     if preset
         .executor
@@ -57,7 +60,7 @@ mod tests {
     fn allowed() -> ResolvedPreset {
         ResolvedPreset {
             provider: Some("custom".into()),
-            model: "gpt-6-astra".into(),
+            model: "opus".into(),
             url: Some("http://127.0.0.1:8787/v1".into()),
             api_key: Some("synthetic".into()),
             prompt: None,
@@ -67,8 +70,13 @@ mod tests {
     }
 
     #[test]
-    fn personal_generative_policy_accepts_only_explicit_astra_route() {
+    fn personal_generative_policy_accepts_only_explicit_proxy_route() {
         assert!(validate_generative_preset(&allowed(), true).is_ok());
+        for model in ["opus", "sonnet", "haiku"] {
+            let mut p = allowed();
+            p.model = model.into();
+            assert!(validate_generative_preset(&p, true).is_ok());
+        }
         for provider in [
             None,
             Some(""),
@@ -84,7 +92,17 @@ mod tests {
             assert!(validate_generative_preset(&p, true).is_err());
             assert!(validate_generative_preset(&p, false).is_ok());
         }
-        for model in ["", "auto", "GPT-6-ASTRA", "gpt-6-astra ", "other"] {
+        for model in [
+            "",
+            "auto",
+            "default",
+            "legacy-model",
+            "OPUS",
+            "opus ",
+            " sonnet",
+            "claude-opus-4",
+            "other",
+        ] {
             let mut p = allowed();
             p.model = model.into();
             assert!(validate_generative_preset(&p, true).is_err());

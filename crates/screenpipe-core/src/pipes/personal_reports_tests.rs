@@ -9,8 +9,8 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
     let pipes = dir.path().join("pipes");
     std::fs::create_dir(&pipes).unwrap();
     let store = json!({"settings": {
-        "personalReports": {"presetId": "chosen-astra", "disclosureVersion": 1},
-        "aiPresets": [{"id": "chosen-astra", "provider": "custom", "model": "gpt-6-astra",
+        "personalReports": {"presetId": "chosen-proxy", "disclosureVersion": 1},
+        "aiPresets": [{"id": "chosen-proxy", "provider": "custom", "model": "sonnet",
             "url": "http://127.0.0.1:8787/v1", "apiKey": "synthetic"}]
     }});
     std::fs::write(dir.path().join("store.bin"), store.to_string()).unwrap();
@@ -35,7 +35,8 @@ fn personal_reports_enroll_exact_templates_without_rewriting_them() {
         let (mut config, _) = parse_frontmatter(raw).unwrap();
         personal_reports::enroll(&pipes, name, raw, &mut config, true);
         assert!(config.enabled);
-        assert_eq!(config.preset, vec!["chosen-astra"]);
+        assert_eq!(config.preset, vec!["chosen-proxy"]);
+        assert_eq!(config.model, "sonnet");
         let schedule = config.schedule_config.as_ref().unwrap();
         assert_eq!((schedule.at_hour, schedule.at_minute), (hour, minute));
         assert_eq!(schedule.days_of_week, days);
@@ -82,7 +83,7 @@ fn personal_reports_defer_missing_consent_and_never_choose_a_default() {
     for settings in [
         json!({}),
         json!({"personalReports":{"presetId":"missing","disclosureVersion":1}}),
-        json!({"personalReports":{"presetId":"chosen-astra","disclosureVersion":0}}),
+        json!({"personalReports":{"presetId":"chosen-proxy","disclosureVersion":0}}),
     ] {
         std::fs::write(
             dir.path().join("store.bin"),
@@ -115,7 +116,7 @@ fn personal_reports_run_resolution_rejects_fallbacks_and_stale_consent() {
     let preset = personal_reports::resolve_run(&pipes, "day-recap", &config, true)
         .unwrap()
         .unwrap();
-    assert_eq!(preset.model, "gpt-6-astra");
+    assert_eq!(preset.model, "sonnet");
     assert_eq!(preset.provider.as_deref(), Some("custom"));
     assert_eq!(preset.url.as_deref(), Some("http://127.0.0.1:8787/v1"));
     for field in ["fallback", "cloud", "history", "subagent", "chat"] {
@@ -378,7 +379,7 @@ fn personal_reports_dispatch_rechecks_revoked_authorization() {
             &pipes,
             "day-recap",
             &config,
-            "gpt-6-astra",
+            "sonnet",
             Some("custom"),
             Some("http://127.0.0.1:8787/v1"),
             Some("synthetic"),

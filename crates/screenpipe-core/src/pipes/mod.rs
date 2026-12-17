@@ -2224,7 +2224,7 @@ fn resolve_local_chat_preset_for(
 
     let invalid = || {
         anyhow::anyhow!(
-            "personal AI requires an explicitly selected, saved custom gpt-6-astra preset at http://127.0.0.1:8787/v1 with credentials and no alternate executor; repair the selection in AI settings"
+            "personal AI requires an explicitly selected, saved custom preset at http://127.0.0.1:8787/v1 using model opus, sonnet or haiku with credentials and no alternate executor; repair the selection in AI settings"
         )
     };
     let id = preset_id
@@ -12482,8 +12482,8 @@ mod tests {
             assert!(!temp.path().join("store.bin").exists());
         }
         let bytes = serde_json::to_vec(&serde_json::json!({"settings":{"aiPresets":[{
-            "id":"astra", "defaultPreset":true, "provider":"custom",
-            "model":"gpt-6-astra", "url":"http://127.0.0.1:8787/v1", "apiKey":"synthetic"
+            "id":"proxy", "defaultPreset":true, "provider":"custom",
+            "model":"haiku", "url":"http://127.0.0.1:8787/v1", "apiKey":"synthetic"
         }]}}))
         .unwrap();
         std::fs::write(temp.path().join("store.bin"), &bytes).unwrap();
@@ -12496,22 +12496,22 @@ mod tests {
         ] {
             assert!(resolve_local_chat_preset_for(&pipes_dir, id, true).is_err());
         }
-        let preset = resolve_local_chat_preset_for(&pipes_dir, Some("astra"), true).unwrap();
-        assert_eq!(preset.model, "gpt-6-astra");
+        let preset = resolve_local_chat_preset_for(&pipes_dir, Some("proxy"), true).unwrap();
+        assert_eq!(preset.model, "haiku");
         assert_eq!(preset.api_key.as_deref(), Some("synthetic"));
         // Ordinary chat still falls back to the saved default for stale IDs.
         assert_eq!(
             resolve_local_chat_preset_for(&pipes_dir, Some("missing"), false)
                 .unwrap()
                 .model,
-            "gpt-6-astra"
+            "haiku"
         );
         assert_eq!(std::fs::read(temp.path().join("store.bin")).unwrap(), bytes);
     }
 
     #[test]
     fn personal_preset_validation_precedes_oauth_and_rejects_executor_fields() {
-        let valid = serde_json::json!({"provider":"custom", "model":"gpt-6-astra",
+        let valid = serde_json::json!({"provider":"custom", "model":"haiku",
             "url":"http://127.0.0.1:8787/v1", "apiKey":"synthetic"});
         assert!(
             resolved_preset_from_value(&valid, true, || panic!("OAuth must not run")).is_some()
@@ -12553,7 +12553,7 @@ mod tests {
             b"{\"settings\":{\"aiPresets\":[]}}",
         ] {
             std::fs::write(temp.path().join("store.bin"), bytes).unwrap();
-            assert!(resolve_local_chat_preset_for(&pipes_dir, Some("astra"), true).is_err());
+            assert!(resolve_local_chat_preset_for(&pipes_dir, Some("proxy"), true).is_err());
             assert_eq!(std::fs::read(temp.path().join("store.bin")).unwrap(), bytes);
         }
     }

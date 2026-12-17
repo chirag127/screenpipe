@@ -16,7 +16,7 @@ pub(super) fn applies(name: &str, personal: bool) -> bool {
 
 fn binding(pipes_dir: &Path) -> Result<(String, ResolvedPreset)> {
     let deferred = || {
-        anyhow!("Personal reports deferred: save scoped report disclosure authorization and an exact Astra preset selection in personalReports settings; no provider fallback is allowed")
+        anyhow!("Personal reports deferred: save scoped report disclosure authorization and an exact local proxy preset selection in personalReports settings; no provider fallback is allowed")
     };
     let store = pipes_dir
         .parent()
@@ -68,7 +68,7 @@ pub(super) fn enroll(
     {
         return;
     }
-    let Ok((id, _)) = binding(pipes_dir) else {
+    let Ok((id, preset)) = binding(pipes_dir) else {
         return;
     };
     let (hour, minute, days) = match name {
@@ -96,7 +96,7 @@ pub(super) fn enroll(
         max_occurrences: None,
     });
     config.preset = vec![id];
-    config.model = "gpt-6-astra".into();
+    config.model = preset.model;
     config.provider = Some("custom".into());
 }
 
@@ -127,7 +127,7 @@ pub(super) fn resolve_run(
 }
 
 fn bail_report() -> Result<()> {
-    Err(anyhow!("Personal reports deferred: select only the authorized Astra preset with the Pi executor, no fallback, event triggers, connections, session continuation, subagents or existing chat destination"))
+    Err(anyhow!("Personal reports deferred: select only the authorized local proxy preset with the Pi executor, no fallback, event triggers, connections, session continuation, subagents or existing chat destination"))
 }
 
 /// A report can wait behind another scheduled job. Re-read consent and binding

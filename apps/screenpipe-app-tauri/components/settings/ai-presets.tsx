@@ -36,7 +36,7 @@ import { testAiPresetConnection } from "@/lib/utils/ai-preset-connection";
 import { geminiSelectionUpdate, isGeminiPreset, type AIProviderChoice } from "@/lib/utils/gemini-preset";
 import { CHATGPT_FALLBACK_MODELS } from "@/lib/utils/chatgpt-preset";
 import { PERSONAL_LOCAL_BUILD } from "@/lib/personal-local-build";
-import { canonicalPersonalPreset, initialPersonalLocalPreset, sapAicPresetDraft } from "@/lib/personal-local-preset";
+import { canonicalPersonalPreset, initialPersonalLocalPreset, localProxyPresetDraft } from "@/lib/personal-local-preset";
 import { openBusinessUpgradeSurface } from "@/lib/upgrade-flow";
 import { Label } from "../ui/label";
 import { Input } from "../ui/input";
@@ -278,13 +278,13 @@ const AISection = ({
   const [modelLimitsOpen, setModelLimitsOpen] = useState(false);
   const diagnosticsAbortRef = useRef<AbortController | null>(null);
   const customUrlRef = useRef<HTMLInputElement>(null);
-  const [sapPreparationCount, setSapPreparationCount] = useState(0);
+  const [proxyPreparationCount, setProxyPreparationCount] = useState(0);
 
   useEffect(() => {
-    if (sapPreparationCount === 0) return;
+    if (proxyPreparationCount === 0) return;
     customUrlRef.current?.scrollIntoView({ block: "center", behavior: "instant" });
     customUrlRef.current?.focus({ preventScroll: true });
-  }, [sapPreparationCount]);
+  }, [proxyPreparationCount]);
   const [chatgptLoggedIn, setChatgptLoggedIn] = useState(false);
   const [chatgptLoading, setChatgptLoading] = useState(false);
   const [chatgptChecking, setChatgptChecking] = useState(
@@ -1321,16 +1321,16 @@ const AISection = ({
       {PERSONAL_LOCAL_BUILD && (
         <div className="rounded-lg border p-3 space-y-2 text-sm">
           <p className="font-medium">Personal local mode</p>
-          <p className="text-muted-foreground">New presets propose the personal Astra route. SAP AIC may incur usage costs and requires its usual authorization. A local proxy does not mean local inference. Local transcription, OCR, and embeddings are separate.</p>
+          <p className="text-muted-foreground">New presets propose the local proxy route. The proxy may forward requests to a hosted model provider that can incur usage costs. A local proxy does not mean local inference. Local transcription, OCR, and embeddings are separate.</p>
           {!preset && (
             <Button type="button" variant="outline" onClick={() => {
-              updateSettingsPreset(sapAicPresetDraft(settingsPreset));
-              setSapPreparationCount((count) => count + 1);
+              updateSettingsPreset(localProxyPresetDraft(settingsPreset));
+              setProxyPreparationCount((count) => count + 1);
             }}>
-              Prepare SAP AIC settings
+              Prepare local proxy settings
             </Button>
           )}
-          <p className="text-muted-foreground">This prepares the fields below; it does not install or start the proxy. The setup draft uses Custom, http://127.0.0.1:8787/v1, and gpt-6-astra. Supply the configured proxy API key, not SAP session cookies, and test the connection before saving. Personal AI requires an authenticated proxy; keyless proxy configurations are not supported. Saved presets are preserved. These defaults do not yet enforce routing across all AI entry points.</p>
+          <p className="text-muted-foreground">This prepares the fields below; it does not install or start the proxy. The setup draft uses Custom, http://127.0.0.1:8787/v1, and model opus; personal AI requires a custom preset at http://127.0.0.1:8787/v1 using model opus, sonnet or haiku. Supply the configured proxy API key, not browser session cookies, and test the connection before saving. Personal AI requires an authenticated proxy; keyless proxy configurations are not supported. Saved presets are preserved. These defaults do not yet enforce routing across all AI entry points.</p>
         </div>
       )}
 
@@ -1385,7 +1385,7 @@ const AISection = ({
 
       {settingsPreset?.provider === "custom" && !isGeminiPreset(settingsPreset) && (
         <ValidatedInput
-          key={`url-${settingsPreset?.provider}-${sapPreparationCount}`}
+          key={`url-${settingsPreset?.provider}-${proxyPreparationCount}`}
           id="customAiUrl"
           ref={customUrlRef}
           label={ui("Custom URL")}

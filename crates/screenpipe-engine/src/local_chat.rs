@@ -230,7 +230,7 @@ mod tests {
     #[tokio::test]
     async fn personal_dispatch_validates_before_transport_and_preserves_body() {
         let mut allowed = preset(Some("custom"), Some("http://127.0.0.1:8787/v1"));
-        allowed.model = "gpt-6-astra".into();
+        allowed.model = "opus".into();
         let body = json!({"model":"saved-id", "stream":true,
             "messages":[{"role":"user", "content":"synthetic"}],
             "tools":[{"type":"function", "function":{"name":"synthetic"}}]});
@@ -242,7 +242,7 @@ mod tests {
                 assert!(personal);
                 assert_eq!(upstream.url, "http://127.0.0.1:8787/v1/chat/completions");
                 assert_eq!(upstream.api_key.as_deref(), Some("k"));
-                assert_eq!(sent["model"], "gpt-6-astra");
+                assert_eq!(sent["model"], "opus");
                 assert_eq!(sent["messages"], body["messages"]);
                 assert_eq!(sent["tools"], body["tools"]);
                 assert_eq!(sent["stream"], true);
@@ -262,7 +262,7 @@ mod tests {
             Some("acp"),
         ] {
             let mut invalid = preset(provider, Some("http://127.0.0.1:8787/v1"));
-            invalid.model = "gpt-6-astra".into();
+            invalid.model = "opus".into();
             let response = dispatch_preset_with(invalid, json!({}), true, |_, _, _| async {
                 panic!("invalid preset must never reach transport")
             })
@@ -274,7 +274,7 @@ mod tests {
     #[tokio::test]
     async fn personal_dispatch_does_not_retry_provider_failure() {
         let mut allowed = preset(Some("custom"), Some("http://127.0.0.1:8787/v1"));
-        allowed.model = "gpt-6-astra".into();
+        allowed.model = "opus".into();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let response = dispatch_preset_with(allowed, json!({}), true, |_, _, _| async {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -316,10 +316,10 @@ mod tests {
             let response = send_upstream(
                 Upstream {
                     url: format!("{}/v1/chat/completions", server.uri()),
-                    model: "gpt-6-astra".into(),
+                    model: "opus".into(),
                     api_key: Some("synthetic".into()),
                 },
-                json!({"model":"gpt-6-astra"}),
+                json!({"model":"opus"}),
                 true,
             )
             .await;
@@ -351,7 +351,7 @@ mod tests {
         let store_path = temp.path().join("store.bin");
         let bytes = serde_json::to_vec(&json!({"settings":{"aiPresets":[{
             "id":"saved", "defaultPreset":true, "provider":"custom",
-            "model":"gpt-6-astra", "url":"http://127.0.0.1:8787/v1", "apiKey":"synthetic"
+            "model":"opus", "url":"http://127.0.0.1:8787/v1", "apiKey":"synthetic"
         }]}}))
         .unwrap();
         std::fs::write(&store_path, &bytes).unwrap();
@@ -373,7 +373,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_dispatch_keeps_non_astra_presets() {
+    async fn ordinary_dispatch_keeps_non_proxy_presets() {
         let response = dispatch_preset_with(
             preset(Some("openai"), None),
             json!({"model":"saved-id"}),

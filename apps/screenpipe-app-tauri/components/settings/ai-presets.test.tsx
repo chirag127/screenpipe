@@ -54,7 +54,7 @@ async function enter(label: RegExp, value: string) {
 }
 
 async function prepare() {
-  const button = screen.getByRole("button", { name: /SAP AIC/i });
+  const button = screen.getByRole("button", { name: /prepare local proxy settings/i });
   await act(async () => {
     button.focus();
     fireEvent.click(button);
@@ -70,8 +70,8 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
-describe("SAP AIC preset preparation", () => {
-  it.each(["provider", "origin"])("discards a pending old %s key before preparing SAP", async (route) => {
+describe("local proxy preset preparation", () => {
+  it.each(["provider", "origin"])("discards a pending old %s key before preparing the local proxy", async (route) => {
     await openForm();
     if (route === "provider") {
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Claude API", exact: true })); });
@@ -82,8 +82,8 @@ describe("SAP AIC preset preparation", () => {
     await prepare();
     await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
     expect(screen.getByLabelText(/API Key/)).toHaveValue("");
-    const sapRequests = vi.mocked(tauriFetchWithDeadline).mock.calls.filter(([url]) => String(url).startsWith("http://127.0.0.1:8787/"));
-    expect(sapRequests.every(([, init]) => !JSON.stringify(init?.headers).includes("test-only-stale-key"))).toBe(true);
+    const proxyRequests = vi.mocked(tauriFetchWithDeadline).mock.calls.filter(([url]) => String(url).startsWith("http://127.0.0.1:8787/"));
+    expect(proxyRequests.every(([, init]) => !JSON.stringify(init?.headers).includes("test-only-stale-key"))).toBe(true);
     expect(vi.mocked(testAiPresetConnection).mock.calls.some(([preset]) => preset.url?.startsWith("http://127.0.0.1:8787/") && preset.apiKey === "test-only-stale-key")).toBe(false);
   });
 
@@ -119,11 +119,11 @@ describe("SAP AIC preset preparation", () => {
   it.each(["http://127.0.0.1:8787/v1", " http://127.0.0.1:8787/v1/ "])("tests and saves the canonical dispatch URL for %s", async (url) => {
     await openForm();
     await enter(/Custom URL/, url);
-    await enter(/API Key/, "test-only-sap-key");
+    await enter(/API Key/, "test-only-proxy-key");
     await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
     expect(testAiPresetConnection).toHaveBeenLastCalledWith(expect.objectContaining({ url: "http://127.0.0.1:8787/v1" }), expect.anything());
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Create preset", exact: true })); });
-    expect(fixtures.updateSettings).toHaveBeenCalledWith({ aiPresets: [expect.objectContaining({ provider: "custom", model: "gpt-6-astra", url: "http://127.0.0.1:8787/v1", apiKey: "test-only-sap-key" })] });
+    expect(fixtures.updateSettings).toHaveBeenCalledWith({ aiPresets: [expect.objectContaining({ provider: "custom", model: "opus", url: "http://127.0.0.1:8787/v1", apiKey: "test-only-proxy-key" })] });
   });
 
   it("keeps ordinary custom providers keyless", async () => {
@@ -145,21 +145,27 @@ describe("SAP AIC preset preparation", () => {
     expect(url).toHaveValue("http://127.0.0.1:8787/v1");
     expect(url).toHaveFocus();
     expect(fixtures.scrollIntoView.mock.instances).toContain(url);
-    expect(screen.getByRole("button", { name: /prepare SAP AIC settings/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /prepare local proxy settings/i })).toBeInTheDocument();
     expect(screen.getByText(/does not install or start/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create preset", exact: true })).toBeDisabled();
     expect(fixtures.updateSettings).not.toHaveBeenCalled();
   });
 
+  it("describes the proxy aliases with neutral copy", async () => {
+    await openForm();
+    expect(screen.getByText(/A local proxy does not mean local inference/i)).toBeInTheDocument();
+    expect(screen.getByText(/model opus, sonnet or haiku/i)).toBeInTheDocument();
+  });
+
   it("retains the entered key and focuses the URL on repeated preparation of the same route", async () => {
     await openForm();
-    await enter(/API Key/, "test-only-sap-key");
+    await enter(/API Key/, "test-only-proxy-key");
     await prepare();
-    expect(screen.getByLabelText(/API Key/)).toHaveValue("test-only-sap-key");
+    expect(screen.getByLabelText(/API Key/)).toHaveValue("test-only-proxy-key");
     expect(screen.getByLabelText(/Custom URL/)).toHaveFocus();
     await prepare();
     expect(fixtures.scrollIntoView).toHaveBeenCalledTimes(2);
-    expect(screen.getByLabelText(/API Key/)).toHaveValue("test-only-sap-key");
+    expect(screen.getByLabelText(/API Key/)).toHaveValue("test-only-proxy-key");
   });
 
   it("does not transfer a key from a different provider", async () => {
@@ -175,7 +181,7 @@ describe("SAP AIC preset preparation", () => {
     vi.mocked(testAiPresetConnection).mockResolvedValue({ reply: "test reply", latencyMs: 1 });
     await openForm();
     await prepare();
-    await enter(/API Key/, "test-only-sap-key");
+    await enter(/API Key/, "test-only-proxy-key");
     const save = () => screen.getByRole("button", { name: "Create preset", exact: true });
     expect(save()).toBeDisabled();
     await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
