@@ -107,6 +107,62 @@ describe("local API URL boundary", () => {
     }
   });
 
+  it("authenticates resource health with general API auth disabled", async () => {
+    tauriMocks.getLocalApiConfig.mockResolvedValue({
+      key: null, port: 3041, auth_enabled: false, resource_control_key: "desktop-secret",
+    });
+    await api.refreshApiConfig();
+    await api.localFetch("/resources/health");
+    expect(requestHeaders(0).get("Authorization")).toBe("Bearer desktop-secret");
+    expect(transport.mock.calls[0]?.[1]).toMatchObject({ redirect: "error" });
+    expect(String(transport.mock.calls[0]?.[0])).toContain("http://localhost:3041/");
+    expect(api.getApiKey()).toBeNull();
+    expect(api.getAuthHeaders()).toEqual({});
+    expect(api.appendAuthToken("ws://localhost:3041/ws/events")).not.toContain("token=");
+    expect(document.cookie).not.toContain("desktop-secret");
+    expect(document.cookie).not.toContain("screenpipe_auth=");
+  });
+
+  it("never sends the desktop credential to generic fetch, other routes or other origins", async () => {
+    tauriMocks.getLocalApiConfig.mockResolvedValue({
+      key: null, port: 3030, auth_enabled: false, resource_control_key: "desktop-secret",
+    });
+    await api.refreshApiConfig();
+    await window.fetch("http://localhost:3030/resources/health");
+    for (const path of ["/health", "/resources/health/extra", "/search?next=/resources/health",
+      "https://attacker.example/resources/health", "http://localhost:3031/resources/health",
+      "http://localhost:3030@attacker.example/resources/health"]) {
+      await api.localFetch(path);
+    }
+    for (let i = 0; i < transport.mock.calls.length; i++) {
+      expect(requestHeaders(i).has("Authorization")).toBe(false);
+    }
+  });
+
+  it.each([null, "previous-generation"])("recovers a missing or rotated desktop credential (%s) through IPC", async oldKey => {
+    tauriMocks.getLocalApiConfig.mockResolvedValue({
+      key: null, port: 3030, auth_enabled: false, resource_control_key: oldKey,
+    });
+    await api.refreshApiConfig();
+    tauriMocks.getLocalApiConfig.mockResolvedValue({
+      key: null, port: 3030, auth_enabled: false, resource_control_key: "new-generation",
+    });
+    transport.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await api.localFetch("/resources/health");
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(requestHeaders(1).get("Authorization")).toBe("Bearer new-generation");
+    expect(api.getAuthHeaders()).toEqual({});
+  });
+
+  it("keeps the general bearer credential when API auth is enabled", async () => {
+    tauriMocks.getLocalApiConfig.mockResolvedValue({
+      key: "local-secret", port: 3030, auth_enabled: true, resource_control_key: "desktop-secret",
+    });
+    await api.refreshApiConfig();
+    await api.localFetch("/resources/health");
+    expect(requestHeaders().get("Authorization")).toBe("Bearer local-secret");
+  });
+
   it("still attaches the bearer key to localFetch paths", async () => {
     await api.localFetch("/health");
 

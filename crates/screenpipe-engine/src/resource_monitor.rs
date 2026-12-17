@@ -153,6 +153,7 @@ fn analyze_memory_trend(samples: &[(f64, f64)]) -> Option<LeakStats> {
 /// governance live in `screenpipe-resource`; this type owns only reporting,
 /// leak policy, and engine telemetry integrations.
 pub struct ResourceTelemetryReporter {
+    pub local_health: Arc<crate::resource_health::ResourceHealthCache>,
     diagnostic_shutdown: Arc<DiagnosticShutdown>,
     start_time: Instant,
     resource_log_file: Option<String>, // analyse output here: https://colab.research.google.com/drive/1zELlGdzGdjChWKikSqZTHekm5XRxY-1r?usp=sharing
@@ -451,6 +452,7 @@ impl ResourceTelemetryReporter {
         );
 
         Arc::new(Self {
+            local_health: Arc::default(),
             diagnostic_shutdown: Arc::default(),
             start_time: Instant::now(),
             resource_log_file,
@@ -816,6 +818,7 @@ impl ResourceTelemetryReporter {
                         // sampling interval and the last partial window survive.
                         sampler.refresh();
                         let snapshot = sampler.snapshot();
+                        monitor.local_health.observe(&snapshot);
                         window.observe(
                             f64::from(snapshot.total_cpu_percent),
                             snapshot.total_memory_gb,
@@ -853,6 +856,7 @@ impl ResourceTelemetryReporter {
                             unsafe { malloc_trim(0) };
                         }
                         let snapshot = sampler.snapshot();
+                        monitor.local_health.observe(&snapshot);
                         window.observe(
                             f64::from(snapshot.total_cpu_percent),
                             snapshot.total_memory_gb,

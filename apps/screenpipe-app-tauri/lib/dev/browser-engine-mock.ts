@@ -247,6 +247,11 @@ export function mockLocalApiResponse(
     pagination: { limit: 100, offset: 0, total: 0 },
   };
 
+  if (url.pathname === "/resources/health") {
+    const state = typeof window === "undefined" ? "current" : new URLSearchParams(window.location.search).get("resourceState") ?? "current";
+    const sampled = state === "current" || state === "stale";
+    return Response.json({ state, sample_age_seconds: sampled ? (state === "stale" ? 120 : 12) : null, process_tree_cpu_percent: sampled ? 125.5 : null, process_tree_rss_gib: sampled ? 1.25 : null, available_ram_gib: sampled ? 8 : null });
+  }
   if (url.pathname === "/privacy/status") {
     const state = typeof window === "undefined" ? "processing" : new URLSearchParams(window.location.search).get("privacyState") ?? "processing";
     if (state === "unavailable") return Response.json({ error: "synthetic unavailable" }, { status: 503 });

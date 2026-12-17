@@ -175,6 +175,7 @@ mod tests {
             (Method::GET, "/browser/ws", false),
             (Method::GET, "/cloud-agents/cursor-agents", false),
             (Method::POST, "/vault/lock", true),
+            (Method::GET, "/resources/health", false),
         ] {
             let response = router
                 .clone()

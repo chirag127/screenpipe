@@ -625,6 +625,7 @@ pub async fn get_local_api_config(app_handle: tauri::AppHandle) -> serde_json::V
             if let Some(ref core) = *guard {
                 return serde_json::json!({
                     "key": core.local_api_key,
+                    "resource_control_key": core.resource_control_key,
                     "port": core.port,
                     "auth_enabled": core.local_api_key.is_some(),
                 });

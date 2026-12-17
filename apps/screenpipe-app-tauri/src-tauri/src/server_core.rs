@@ -57,6 +57,8 @@ pub struct ServerCore {
     /// Local API auth key — exposed to the frontend via Tauri command so
     /// localFetch can inject it synchronously (no async store race).
     pub local_api_key: Option<String>,
+    /// Per-generation credential shared only with the desktop through local IPC.
+    pub resource_control_key: String,
     pub history_access: screenpipe_engine::history_access::HistoryAccessPolicy,
     /// Shutdown signal for the redaction reconciliation workers. Fired
     /// from `shutdown()` so the workers exit before the tokio runtime
@@ -668,6 +670,7 @@ impl ServerCore {
             config.video_quality.clone(),
         );
         let diagnostic_shutdown = resource_reporter.shutdown_handle();
+        server.resource_health = Some(resource_reporter.local_health.clone());
         server.diagnostic_shutdown = diagnostic_shutdown.clone();
         server.diagnostic_report_interval =
             screenpipe_engine::telemetry_reporting::DESKTOP_DIAGNOSTIC_REPORT_INTERVAL;
@@ -684,6 +687,10 @@ impl ServerCore {
         server.manual_meeting = Some(manual_meeting.clone());
         server.api_auth = config.api_auth;
         server.api_auth_key = config.api_auth_key.clone();
+        // Separate, per-generation credential for the local resource health reading.
+        // Never publish it through HTTP, pairing, pipe environments or settings.
+        let resource_control_key = uuid::Uuid::new_v4().to_string();
+        server.resource_control_key = Some(resource_control_key.clone());
         // Cloud JWT for /v1/chat/completions proxy. config.user_id carries
         // the Clerk JWT (despite the name — see line 96 where the same value
         // is used as the cloud transcription bearer). Pi's bash deliberately
@@ -1540,6 +1547,7 @@ impl ServerCore {
             data_path,
             port: config.port,
             local_api_key: config.api_auth_key.clone(),
+            resource_control_key,
             history_access,
             redact_shutdown,
             oauth_refresher: oauth_refresher_handle,
